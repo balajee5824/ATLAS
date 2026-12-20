@@ -1,0 +1,140 @@
+%PDF-1.4
+1 0 obj
+<<
+  /Type /Catalog
+  /Pages 2 0 R
+>>
+endobj
+2 0 obj
+<<
+  /Type /Pages
+  /Kids [3 0 R 4 0 R]
+  /Count 2
+>>
+endobj
+3 0 obj
+<<
+  /Type /Page
+  /Parent 2 0 R
+  /MediaBox [0 0 612 792]
+  /Contents 5 0 R
+  /Resources <<
+    /Font <<
+      /F1 7 0 R
+      /F2 8 0 R
+    >>
+  >>
+>>
+endobj
+4 0 obj
+<<
+  /Type /Page
+  /Parent 2 0 R
+  /MediaBox [0 0 612 792]
+  /Contents 6 0 R
+  /Resources <<
+    /Font <<
+      /F1 7 0 R
+      /F2 8 0 R
+    >>
+  >>
+>>
+endobj
+5 0 obj
+<< /Length 520 >>
+stream
+BT
+/F1 20 Tf
+50 720 Td
+(CASE STUDY: TIER-1 ASEAN BANK CORE CLOUD MIGRATION) Tj
+/F2 10 Tf
+0 -24 Td
+(1CloudHub Enterprise Delivery Practice | Singapore HQ) Tj
+/F1 13 Tf
+0 -36 Td
+(1. Executive Summary & Client Background) Tj
+/F2 11 Tf
+0 -20 Td
+(A premier Singapore-headquartered financial institution with operations across 4 ASEAN) Tj
+0 -16 Td
+(countries selected 1CloudHub to migrate 48 core banking and wealth management workloads) Tj
+0 -16 Td
+(to a high-availability AWS multi-region landing zone compliant with MAS TRM guidelines.) Tj
+/F1 13 Tf
+0 -32 Td
+(2. Verified Delivery Outcomes & Production Benchmarks) Tj
+/F2 11 Tf
+0 -20 Td
+(- 48 complex microservices cut over across 16 weeks with ZERO rollbacks.) Tj
+0 -16 Td
+(- 99.995% production uptime achieved throughout national holiday cutover weekends.) Tj
+0 -16 Td
+(- 34.2% annual run-rate cloud infrastructure reduction validated by finance audits.) Tj
+0 -16 Td
+(- Recovery Time Objective (RTO) reduced from 4 hours to under 2 minutes.) Tj
+ET
+endstream
+endobj
+6 0 obj
+<< /Length 480 >>
+stream
+BT
+/F1 16 Tf
+50 720 Td
+(CASE STUDY: CONTINUED - ARCHITECTURE & GOVERNANCE) Tj
+/F1 13 Tf
+0 -36 Td
+(3. Regulatory Compliance & Landing Zone Controls) Tj
+/F2 11 Tf
+0 -20 Td
+(The deployment incorporated automated guardrails for data residency, end-to-end) Tj
+0 -16 Td
+(AES-256 envelope encryption, and immutable audit logging conforming to MAS TRM,) Tj
+0 -16 Td
+(BNM RMiT, and international ISO/IEC 27001 standards.) Tj
+/F1 13 Tf
+0 -32 Td
+(4. Fact-Check Sign-off) Tj
+/F2 11 Tf
+0 -20 Td
+(Verified by: Marcus Chen, Head of Cloud Delivery & Architecture) Tj
+0 -16 Td
+(Approved by: Mei Lin Tan, VP Content Governance & Strategy) Tj
+0 -16 Td
+(Review Status: Published & Verified | Cadence: Mandatory Quarterly) Tj
+ET
+endstream
+endobj
+7 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica-Bold
+>>
+endobj
+8 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica
+>>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000123 00000 n 
+0000000282 00000 n 
+0000000441 00000 n 
+0000001015 00000 n 
+0000001549 00000 n 
+0000001625 00000 n 
+trailer
+<<
+  /Size 9
+  /Root 1 0 R
+>>
+startxref
+1696
+%%EOF

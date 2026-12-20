@@ -1,0 +1,668 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: 'Saans';
+  src: url('https://cdn.prod.website-files.com/6afc73ce976e44926dda6e5a/6afc73ce976e44926dda6e85_Saans-w450s0m0.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('https://cdn.prod.website-files.com/6afc73ce976e44926dda6e5a/6afc73ce976e44926dda7000_or3nQ6H-1_WfwkMZI_qYFrcdmhHkjko.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --swatch--rose-50: #f1eeee;
+  --swatch--rose-75: #e6dede;
+  --swatch--rose-100: #e8dde0;
+  --swatch--rose-150: #d7cece;
+  --swatch--rose-200: #d8c9c9;
+  --swatch--rose-300: #baafaf;
+  --swatch--rose-400: #9f9494;
+  --swatch--rose-450: #857676;
+  --swatch--rose-500: #7a6c6c;
+  --swatch--rose-900: #301717;
+  --swatch--dark-900: #000000;
+  --swatch--dark-800: #141212;
+  --swatch--glow-red: #cf3428;
+  --swatch--glow-orange: #ea7a3c;
+  --swatch--glow-yellow: #f3c873;
+  --swatch--glow-peach: #ffd9a9;
+  --brand-sky: #4fc3e8;
+  --brand-sky-deep: #0284c7;
+  --brand-orange: #f7941e;
+  --brand-green: #7ac143;
+  --brand-gold: #b5842e;
+}
+
+html {
+  box-sizing: border-box;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
+  scroll-padding-top: 5rem;
+}
+
+*, *::before, *::after {
+  box-sizing: inherit;
+}
+
+body {
+  font-family: 'Saans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background-color: var(--swatch--rose-50);
+  color: var(--swatch--dark-900);
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
+}
+
+/* Remove 300ms tap delay on interactive elements across Safari iOS & mobile browsers */
+button,
+a,
+[role="button"],
+input,
+select,
+textarea {
+  touch-action: manipulation;
+}
+
+.font-mono-identia {
+  font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Marquee animation */
+@keyframes marquee {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-50%, 0, 0); }
+}
+
+.animate-marquee {
+  animation: marquee 25s linear infinite;
+}
+
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
+/* Identia Chip cut corners */
+.chip-container {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  background: transparent;
+  color: inherit;
+}
+
+/* Identia signature merged slanted button pair */
+.btn-merge-right {
+  border-radius: 9px 4px 4px 9px;
+  -webkit-clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+  clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+}
+
+.btn-merge-left {
+  border-radius: 4px 9px 9px 4px;
+  -webkit-clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);
+  clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);
+}
+
+/* Country map breathing effect */
+@keyframes access-breathe {
+  from { opacity: 0.82; transform: scale(1); }
+  to { opacity: 1; transform: scale(1.02); }
+}
+
+.breathe-map {
+  animation: access-breathe 3.5s ease-in-out infinite alternate;
+}
+
+/* Custom footer slant clip-paths */
+.site-footer_brand_card {
+  -webkit-clip-path: polygon(0% 0%, 100% 0%, 100% 86%, 88% 100%, 0% 100%);
+  clip-path: polygon(0% 0%, 100% 0%, 100% 86%, 88% 100%, 0% 100%);
+}
+
+.site-footer_legal_card {
+  -webkit-clip-path: polygon(12% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 14%);
+  clip-path: polygon(12% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 14%);
+}
+
+/* Scoped internal workspace theme (never alters landing page) */
+.workspace-theme {
+  font-family: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: -0.01em;
+}
+
+.workspace-heading {
+  font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, sans-serif;
+  letter-spacing: -0.025em;
+}
+
+.glean-mesh-bg {
+  background: linear-gradient(125deg, #f8a78c 0%, #f5cf94 46%, #b4dbe9 100%);
+}
+
+/* Starfield diagonal gradient (#2E1F6E top-left -> #8B3F9E mid -> #F2A679 bottom-right) */
+.glean-starfield-bg {
+  background: linear-gradient(135deg, #2e1f6e 0%, #632f8a 42%, #8b3f9e 68%, #db7b7d 86%, #f2a679 100%);
+}
+
+.glean-wordmark-glow {
+  filter: drop-shadow(0 0 20px rgba(255, 255, 255, 0.42));
+}
+
+.glean-card {
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+}
+
+@keyframes gleanModalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.glean-modal-enter {
+  animation: gleanModalIn 150ms ease-out forwards;
+}
+
+@keyframes gleanToastSlide {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -14px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.glean-toast-enter {
+  animation: gleanToastSlide 200ms ease-out forwards;
+}
+
+.workspace-window-3d {
+  box-shadow:
+    0 24px 60px -15px rgba(15, 23, 42, 0.16),
+    0 4px 16px -4px rgba(15, 23, 42, 0.06);
+}
+
+.card-3d-tilt {
+  -webkit-transform-style: preserve-3d;
+  transform-style: preserve-3d;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease;
+}
+
+.card-3d-tilt:hover {
+  transform: perspective(900px) translateY(-2px) rotateX(1.2deg);
+  box-shadow:
+    0 14px 30px -10px rgba(91, 91, 245, 0.14),
+    0 4px 12px -4px rgba(15, 23, 42, 0.06);
+}
+
+/* =========================================================================
+   SCOPED AUTHENTICATED APP-SHELL 3D DEPTH & ELEVATION SYSTEM
+   Strictly scoped to `.atlas-app-shell` — zero impact on the public landing page.
+   ========================================================================= */
+.atlas-app-shell {
+  /* 4-level layered elevation system: crisp contact shadow + soft diffused shadow + top specular rim */
+  --atlas-elev-0: none;
+  --atlas-elev-1:
+    0 1px 2px rgba(15, 23, 42, 0.045),
+    0 4px 12px -3px rgba(15, 23, 42, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --atlas-elev-2:
+    0 2px 6px rgba(15, 23, 42, 0.055),
+    0 12px 26px -8px rgba(15, 23, 42, 0.115),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --atlas-elev-3:
+    0 4px 10px rgba(15, 23, 42, 0.07),
+    0 22px 44px -12px rgba(15, 23, 42, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --atlas-elev-4:
+    0 8px 22px rgba(15, 23, 42, 0.11),
+    0 32px 64px -16px rgba(15, 23, 42, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+
+  /* Unified corner radius scale */
+  --atlas-radius-sm: 8px;
+  --atlas-radius-md: 12px;
+  --atlas-radius-lg: 16px;
+
+  /* Motion curve */
+  --atlas-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Ambient top-lit workspace canvas (very subtle depth vs. flat gray) */
+  background-image:
+    radial-gradient(ellipse 90% 420px at 50% -120px, rgba(91, 91, 245, 0.045), transparent 70%),
+    linear-gradient(180deg, #fafbfe 0%, #f5f7fa 100%);
+}
+
+/* Unified corner radius discipline scoped strictly to app-shell surfaces */
+.atlas-app-shell .rounded-\[14px\] {
+  border-radius: var(--atlas-radius-md);
+}
+.atlas-app-shell .rounded-\[10px\] {
+  border-radius: var(--atlas-radius-sm);
+}
+
+/* Layered resting card surface */
+.atlas-app-shell .atlas-surface-raised {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 1) 0%, rgba(251, 252, 254, 1) 100%);
+  box-shadow: var(--atlas-elev-1);
+}
+
+/* Interactive card lift (translateY + subtle scale + elevation jump on hover; tactile press) */
+.atlas-app-shell .atlas-card-lift {
+  box-shadow: var(--atlas-elev-1);
+  transition:
+    transform 180ms var(--atlas-ease),
+    box-shadow 180ms var(--atlas-ease),
+    border-color 160ms ease,
+    background-color 160ms ease;
+  will-change: transform;
+}
+.atlas-app-shell .atlas-card-lift:hover {
+  transform: translateY(-2px) scale(1.01);
+  box-shadow: var(--atlas-elev-2);
+}
+.atlas-app-shell .atlas-card-lift:active {
+  transform: translateY(0) scale(0.996);
+  box-shadow: var(--atlas-elev-1);
+}
+
+/* Calmer hover lift for dense list cards / wide panels (avoid horizontal overflow) */
+.atlas-app-shell .atlas-card-lift-subtle {
+  box-shadow: var(--atlas-elev-1);
+  transition:
+    transform 170ms var(--atlas-ease),
+    box-shadow 170ms var(--atlas-ease),
+    border-color 160ms ease,
+    background-color 160ms ease;
+}
+.atlas-app-shell .atlas-card-lift-subtle:hover {
+  transform: translateY(-1.5px);
+  box-shadow: var(--atlas-elev-2);
+}
+.atlas-app-shell .atlas-card-lift-subtle:active {
+  transform: translateY(0);
+  box-shadow: var(--atlas-elev-1);
+}
+
+/* Upgrade existing app-only .card-3d-tilt & .workspace-window-3d inside app shell */
+.atlas-app-shell .card-3d-tilt {
+  box-shadow: var(--atlas-elev-1);
+  transition:
+    transform 180ms var(--atlas-ease),
+    box-shadow 180ms var(--atlas-ease),
+    border-color 160ms ease,
+    background-color 160ms ease;
+  will-change: transform;
+}
+.atlas-app-shell .card-3d-tilt:hover {
+  transform: translateY(-2px) scale(1.012);
+  box-shadow: var(--atlas-elev-2);
+}
+.atlas-app-shell .card-3d-tilt:active {
+  transform: translateY(0) scale(0.996);
+  box-shadow: var(--atlas-elev-1);
+}
+.atlas-app-shell .workspace-window-3d {
+  box-shadow: var(--atlas-elev-3);
+}
+
+/* Top bar & sticky section glass surface with subtle top-lit vertical gradient */
+.atlas-app-shell .atlas-topbar-glass {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 250, 253, 0.86) 100%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow:
+    0 1px 0 rgba(15, 23, 42, 0.06),
+    0 6px 18px -10px rgba(15, 23, 42, 0.09);
+  transition: box-shadow 180ms var(--atlas-ease), background-color 180ms ease;
+}
+
+.atlas-app-shell .atlas-sticky-section {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.93) 0%, rgba(250, 251, 254, 0.85) 100%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+  transition: box-shadow 180ms var(--atlas-ease), border-color 180ms ease;
+}
+.atlas-app-shell .atlas-sticky-section[data-scrolled="true"] {
+  box-shadow:
+    0 1px 0 rgba(15, 23, 42, 0.06),
+    0 10px 24px -10px rgba(15, 23, 42, 0.14);
+}
+
+/* Left navigation rail soft depth separation */
+.atlas-app-shell .atlas-sidebar-depth {
+  background-image: linear-gradient(180deg, #ffffff 0%, #f9fafc 100%);
+  box-shadow:
+    1px 0 0 rgba(15, 23, 42, 0.055),
+    6px 0 24px -16px rgba(15, 23, 42, 0.1);
+}
+
+/* Active navigation pill with soft inset rim & subtle raise */
+.atlas-app-shell .atlas-nav-active {
+  background-image: linear-gradient(180deg, #f3f4ff 0%, #e7e9ff 100%);
+  box-shadow:
+    0 1px 2px rgba(76, 76, 222, 0.12),
+    0 4px 10px -4px rgba(91, 91, 245, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+/* Frosted glass overlays: drawers, popovers, dropdowns, floating AI assistant panels */
+.atlas-app-shell .atlas-glass-overlay {
+  background-color: rgba(255, 255, 255, 0.88);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(249, 250, 253, 0.86) 100%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: var(--atlas-elev-3);
+}
+
+.atlas-app-shell .atlas-glass-modal {
+  background-color: rgba(255, 255, 255, 0.94);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.97) 0%, rgba(250, 251, 254, 0.93) 100%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+  backdrop-filter: blur(20px) saturate(155%);
+  border-radius: var(--atlas-radius-lg);
+  box-shadow: var(--atlas-elev-4);
+}
+
+.atlas-app-shell .atlas-glass-backdrop {
+  background-color: rgba(15, 23, 42, 0.34);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+/* Tactile primary buttons: subtle vertical top-lit gradient, raised rest, lifted hover, pressed-in active */
+.atlas-app-shell button[class~="bg-[#5B5BF5]"]:not(:disabled),
+.atlas-app-shell button[class~="bg-[#4C4CDE]"]:not(:disabled) {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(0, 0, 0, 0.08) 100%);
+  box-shadow:
+    0 1px 2px rgba(45, 45, 160, 0.28),
+    0 4px 10px -2px rgba(91, 91, 245, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition:
+    transform 150ms var(--atlas-ease),
+    box-shadow 150ms var(--atlas-ease),
+    background-color 150ms ease,
+    filter 150ms ease;
+}
+.atlas-app-shell button[class~="bg-[#5B5BF5]"]:not(:disabled):hover,
+.atlas-app-shell button[class~="bg-[#4C4CDE]"]:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 2px 4px rgba(45, 45, 160, 0.3),
+    0 8px 18px -4px rgba(91, 91, 245, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+.atlas-app-shell button[class~="bg-[#5B5BF5]"]:not(:disabled):active,
+.atlas-app-shell button[class~="bg-[#4C4CDE]"]:not(:disabled):active {
+  transform: translateY(0.5px);
+  box-shadow:
+    0 1px 1px rgba(45, 45, 160, 0.24),
+    inset 0 1px 2px rgba(15, 23, 42, 0.2);
+}
+
+.atlas-app-shell button[class~="bg-[#2F55FA]"]:not(:disabled) {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(0, 0, 0, 0.08) 100%);
+  box-shadow:
+    0 1px 2px rgba(29, 78, 216, 0.28),
+    0 4px 10px -2px rgba(47, 85, 250, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition:
+    transform 150ms var(--atlas-ease),
+    box-shadow 150ms var(--atlas-ease),
+    background-color 150ms ease,
+    filter 150ms ease;
+}
+.atlas-app-shell button[class~="bg-[#2F55FA]"]:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 2px 4px rgba(29, 78, 216, 0.3),
+    0 8px 18px -4px rgba(47, 85, 250, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+.atlas-app-shell button[class~="bg-[#2F55FA]"]:not(:disabled):active {
+  transform: translateY(0.5px);
+  box-shadow:
+    0 1px 1px rgba(29, 78, 216, 0.24),
+    inset 0 1px 2px rgba(15, 23, 42, 0.2);
+}
+
+/* Secondary raised button micro-physics */
+.atlas-app-shell .atlas-btn-secondary {
+  background-image: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 2px 6px -2px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transition:
+    transform 150ms var(--atlas-ease),
+    box-shadow 150ms var(--atlas-ease),
+    border-color 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+}
+.atlas-app-shell .atlas-btn-secondary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.08),
+    0 6px 14px -4px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 1);
+}
+.atlas-app-shell .atlas-btn-secondary:active:not(:disabled) {
+  transform: translateY(0.5px);
+  box-shadow:
+    0 1px 1px rgba(15, 23, 42, 0.06),
+    inset 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+/* Raised icon wells, avatars & status/role badges */
+.atlas-app-shell .atlas-icon-well {
+  background-image: linear-gradient(180deg, #ffffff 0%, #f1f4f9 100%);
+  border: 1px solid rgba(15, 23, 42, 0.065);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 3px 8px -3px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.atlas-app-shell .atlas-avatar-3d {
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.14),
+    0 4px 10px -2px rgba(91, 91, 245, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 0 0 1.5px rgba(255, 255, 255, 0.9);
+}
+
+.atlas-app-shell .atlas-badge-raised {
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.07),
+    0 2px 5px -1px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+/* Inset search bar shell depth */
+.atlas-app-shell .atlas-input-shell {
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    0 1px 0 rgba(255, 255, 255, 0.7);
+  transition:
+    box-shadow 170ms var(--atlas-ease),
+    border-color 170ms ease,
+    background-color 170ms ease;
+}
+.atlas-app-shell .atlas-input-shell:focus-within {
+  box-shadow:
+    0 0 0 3px rgba(91, 91, 245, 0.14),
+    0 6px 18px -6px rgba(91, 91, 245, 0.18);
+}
+
+/* Subtle scroll-reveal entrance (GPU-composited transform + opacity only, <= 240ms) */
+.atlas-app-shell .atlas-reveal {
+  opacity: 0;
+  transform: translateY(8px);
+  transition:
+    opacity 220ms var(--atlas-ease),
+    transform 220ms var(--atlas-ease);
+}
+.atlas-app-shell .atlas-reveal[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Respect user motion preferences strictly */
+@media (prefers-reduced-motion: reduce) {
+  .atlas-app-shell *,
+  .atlas-app-shell *::before,
+  .atlas-app-shell *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .atlas-app-shell .atlas-reveal {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .atlas-app-shell .atlas-card-lift:hover,
+  .atlas-app-shell .atlas-card-lift-subtle:hover,
+  .atlas-app-shell .card-3d-tilt:hover,
+  .atlas-app-shell .atlas-btn-secondary:hover,
+  .atlas-app-shell button:hover,
+  .atlas-app-shell button:active {
+    transform: none !important;
+  }
+}
+/* Cross-browser dynamic viewport height utility (falls back to 100vh on older browsers) */
+.atlas-dvh-screen {
+  height: 100vh;
+  height: 100dvh;
+}
+.atlas-min-dvh-screen {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+/* Safe-area spacing helpers for notched phones & Safari iOS home indicator */
+.atlas-safe-pb {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+.atlas-safe-pt {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Graceful fallbacks where backdrop-filter is unsupported (older Safari / restricted GPUs) */
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .atlas-app-shell .atlas-topbar-glass,
+  .atlas-app-shell .atlas-sticky-section {
+    background-color: rgba(255, 255, 255, 0.98);
+    background-image: none;
+  }
+  .atlas-app-shell .atlas-glass-overlay,
+  .atlas-app-shell .atlas-glass-modal {
+    background-color: #ffffff;
+    background-image: none;
+  }
+  .atlas-app-shell .atlas-glass-backdrop {
+    background-color: rgba(15, 23, 42, 0.56);
+  }
+  header.backdrop-blur-md {
+    background-color: #f1eeee;
+  }
+  header.backdrop-blur-md.text-white {
+    background-color: rgba(0, 0, 0, 0.96);
+  }
+}
+
+/* Touch / coarse-pointer ergonomics: prevent sticky hover transforms & reveal hover-only controls */
+@media (hover: none), (pointer: coarse) {
+  .atlas-app-shell .atlas-card-lift:hover,
+  .atlas-app-shell .atlas-card-lift-subtle:hover,
+  .atlas-app-shell .card-3d-tilt:hover,
+  .atlas-app-shell .atlas-btn-secondary:hover,
+  .atlas-app-shell button[class~="bg-[#5B5BF5]"]:not(:disabled):hover,
+  .atlas-app-shell button[class~="bg-[#4C4CDE]"]:not(:disabled):hover,
+  .atlas-app-shell button[class~="bg-[#2F55FA]"]:not(:disabled):hover {
+    transform: none;
+  }
+  .atlas-touch-reveal {
+    opacity: 1 !important;
+  }
+}
+
+/* Smooth fluid horizontal padding helper for ultrawide -> small mobile */
+.atlas-app-shell .atlas-main-fluid {
+  width: 100%;
+  max-width: min(100%, 1680px);
+  margin-left: auto;
+  margin-right: auto;
+  padding-inline: clamp(0.75rem, 2vw, 2rem);
+  padding-block: clamp(1rem, 2vw, 1.5rem);
+}
+
+/* Consistent Firefox & Safari date/select rendering */
+.atlas-app-shell input[type="date"],
+.atlas-app-shell input[type="search"],
+.atlas-app-shell select {
+  max-width: 100%;
+  font-size: max(12px, 0.75rem);
+}
+@media (max-width: 767px) {
+  /* Prevent Safari iOS auto-zoom on form input focus */
+  .atlas-app-shell input[type="text"],
+  .atlas-app-shell input[type="email"],
+  .atlas-app-shell input[type="search"],
+  .atlas-app-shell input[type="password"],
+  .atlas-app-shell textarea,
+  .atlas-app-shell select {
+    font-size: 16px;
+  }
+}
+
+/* Mobile-safe contained table scrolling with sticky key first column */
+.atlas-table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.atlas-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background-color: #ffffff;
+}
+tbody tr:hover .atlas-sticky-col {
+  background-color: #f8f9fc;
+}
+@media (max-width: 1023px) {
+  .atlas-sticky-col {
+    box-shadow: 4px 0 10px -6px rgba(15, 23, 42, 0.14);
+  }
+}
+
+/* Ensure modals remain scrollable and never clip on 375px portrait or phone landscape */
+.atlas-modal-scroll {
+  max-height: 90vh;
+  max-height: 90dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
