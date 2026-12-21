@@ -175,7 +175,7 @@ test('governance rules enforce ownership, approval-before-publish, Country Head 
   const chPub = canPublishAsset({
     actorRole: 'presales',
     currentStatus: 'approved',
-    ownerName: 'Priya Nair',
+    ownerName: 'Iyda Mol',
   });
   assert.equal(chPub.allowed, false);
 
@@ -183,7 +183,7 @@ test('governance rules enforce ownership, approval-before-publish, Country Head 
   const unapproved = canPublishAsset({
     actorRole: 'admin',
     currentStatus: 'in_review',
-    ownerName: 'Priya Nair',
+    ownerName: 'Iyda Mol',
   });
   assert.equal(unapproved.allowed, false);
 
@@ -199,7 +199,7 @@ test('governance rules enforce ownership, approval-before-publish, Country Head 
   const ok = canPublishAsset({
     actorRole: 'admin',
     currentStatus: 'approved',
-    ownerName: 'Priya Nair',
+    ownerName: 'Iyda Mol',
   });
   assert.equal(ok.allowed, true);
 
@@ -234,8 +234,8 @@ test('quarterly review, duplicate detection, and management KPI computation work
 
   const kpis = computeManagementKpis({
     docs: [
-      { status: 'published', ownerName: 'Elena Vance', assetKey: 'master-company', country: 'Global', nextReviewDate: '2026-12-28' },
-      { status: 'published', ownerName: 'Elena Vance', assetKey: 'solution-migration', country: 'Singapore', isLocalized: true, isAuthorizedLocalization: true, nextReviewDate: '2027-03-01' },
+      { status: 'published', ownerName: 'Ajay Samuel A', assetKey: 'master-company', country: 'Global', nextReviewDate: '2026-12-28' },
+      { status: 'published', ownerName: 'Ajay Samuel A', assetKey: 'solution-migration', country: 'Singapore', isLocalized: true, isAuthorizedLocalization: true, nextReviewDate: '2027-03-01' },
       { status: 'draft', ownerName: '', assetKey: 'draft-1', country: 'Global', nextReviewDate: null },
     ],
     searches: [{ resultCount: 4, latencyMs: 120 }, { resultCount: 2, latencyMs: 180 }],
@@ -261,9 +261,9 @@ test('parseCsvDataset, buildOrgTree, and splitDocumentSections work accurately',
   assert.ok(parsed.previewMarkdown.includes('| Singapore |'));
 
   const tree = buildOrgTree([
-    { uid: 'ceo', fullName: 'Mei Lin Tan', email: 'm@1ch.com', department: 'Exec', country: 'SG', role: 'approver' },
-    { uid: 'vp', fullName: 'Elena Vance', email: 'e@1ch.com', department: 'Brand', country: 'Global', role: 'editor', managerUid: 'ceo' },
-    { uid: 'lead', fullName: 'Mateo Reyes', email: 'ma@1ch.com', department: 'Sales', country: 'PH', role: 'country_head', managerUid: 'vp' },
+    { uid: 'ceo', fullName: 'Geraldine Viji Cruz Xavio', email: 'Geraldine@1cloudhub.com', department: 'Exec', country: 'SG', role: 'approver' },
+    { uid: 'vp', fullName: 'Ajay Samuel A', email: 'ajay.samuel@1cloudhub.com', department: 'Brand', country: 'Global', role: 'editor', managerUid: 'ceo' },
+    { uid: 'lead', fullName: 'July Palafox', email: 'july.palafox@1cloudhub.com', department: 'Sales', country: 'PH', role: 'country_head', managerUid: 'vp' },
   ]);
   assert.equal(tree.length, 1);
   assert.equal(tree[0].person.uid, 'ceo');
@@ -280,6 +280,7 @@ import {
   extractRelevantExcerpt,
   filterCollectionsList,
   filterVerificationQueue,
+  getLiveVerificationTasksCount,
   resolveDocumentFileType,
   selectDistinctTopSources,
 } from './knowledgeEngine.ts';
@@ -341,13 +342,13 @@ test('computeVerifiedUntilDate, filterVerificationQueue, and filterCollectionsLi
       verificationStatus: 'unverified',
       verificationRequestedBy: 'Alex',
       verificationReason: 'Popular document',
-      ownerName: 'Elena Vance',
+      ownerName: 'Ajay Samuel A',
       sourceApp: 'google_drive',
       viewCount: 120,
     },
     {
       verificationStatus: 'verified',
-      ownerName: 'Elena Vance',
+      ownerName: 'Ajay Samuel A',
       sourceApp: 'confluence',
       viewCount: 40,
     },
@@ -361,11 +362,68 @@ test('computeVerifiedUntilDate, filterVerificationQueue, and filterCollectionsLi
   assert.equal(tasks[0].sourceApp, 'google_drive');
 
   const cols = [
-    { name: 'Pillars', description: 'Strategy', creatorName: 'Alex' },
-    { name: 'Benefits', description: 'HR', creatorName: 'Mei' },
+    { name: 'Pillars', description: 'Strategy', creatorName: 'Sridhar' },
+    { name: 'Benefits', description: 'HR', creatorName: 'Iyda' },
   ];
   assert.equal(filterCollectionsList(cols, 'pillar', 'all').length, 1);
-  assert.equal(filterCollectionsList(cols, '', 'Mei').length, 1);
+  assert.equal(filterCollectionsList(cols, '', 'Iyda').length, 1);
+});
+
+test('filterVerificationQueue and getLiveVerificationTasksCount strictly exclude unpublished workflow statuses', () => {
+  const docs = [
+    { id: 1, status: 'draft', verificationStatus: 'unverified', sourceApp: 'knowledge_library' },
+    { id: 2, status: 'in_review', verificationStatus: 'unverified', sourceApp: 'knowledge_library' },
+    { id: 3, status: 'approved', verificationStatus: 'unverified', sourceApp: 'knowledge_library' },
+    { id: 4, status: 'rejected', verificationStatus: 'unverified', sourceApp: 'knowledge_library' },
+    { id: 5, status: 'archived', verificationStatus: 'unverified', sourceApp: 'knowledge_library' },
+    {
+      id: 6,
+      status: 'published',
+      verificationStatus: 'unverified',
+      sourceApp: 'sharepoint',
+      viewCount: 50,
+    },
+    {
+      id: 7,
+      status: 'published',
+      verificationStatus: 'verified',
+      isOutdated: true,
+      nextReviewDate: '2025-01-01',
+      sourceApp: 'knowledge_library',
+      viewCount: 25,
+    },
+    {
+      id: 8,
+      status: 'published',
+      verificationStatus: 'verified',
+      isOutdated: false,
+      nextReviewDate: '2099-01-01',
+      sourceApp: 'knowledge_library',
+      viewCount: 80,
+    },
+  ];
+
+  assert.equal(getLiveVerificationTasksCount(docs), 2);
+
+  const actionNeeded = filterVerificationQueue(docs, {
+    tab: 'tasks',
+    statusFilter: 'all',
+    sourceFilter: 'all',
+  });
+  assert.deepEqual(
+    actionNeeded.map((d) => d.id),
+    [6, 7],
+  );
+
+  const allLive = filterVerificationQueue(docs, {
+    tab: 'all_live',
+    statusFilter: 'all',
+    sourceFilter: 'all',
+  });
+  assert.deepEqual(
+    allLive.map((d) => d.id),
+    [8, 6, 7],
+  );
 });
 
 test('getReviewStalenessStatus, matchesStalenessFilter, and compareByReviewUrgency flag overdue and approaching reviews cleanly', () => {
@@ -430,7 +488,7 @@ test('rankSearchResults combines keyword search with fileFormat, department, upl
       fileName: 'FY26-Cloud-Migration.pptx',
       mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       ownerUid: 'u1',
-      ownerName: 'Elena Vance',
+      ownerName: 'Ajay Samuel A',
       status: 'published',
       accessLevel: 'public',
       allowedDepartments: [],
@@ -453,7 +511,7 @@ test('rankSearchResults combines keyword search with fileFormat, department, upl
       fileName: 'Migration-Pricing.xlsx',
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       ownerUid: 'u2',
-      ownerName: 'Marcus Chen',
+      ownerName: 'Magesh Kumar Selvaraj',
       status: 'published',
       accessLevel: 'public',
       allowedDepartments: [],
@@ -476,7 +534,7 @@ test('rankSearchResults combines keyword search with fileFormat, department, upl
       fileName: 'APAC-Data-Residency.pdf',
       mimeType: 'application/pdf',
       ownerUid: 'u3',
-      ownerName: 'Priya Nair',
+      ownerName: 'Iyda Mol',
       status: 'published',
       accessLevel: 'public',
       allowedDepartments: ['Legal', 'Security'],
@@ -493,11 +551,11 @@ test('rankSearchResults combines keyword search with fileFormat, department, upl
   assert.deepEqual(pptxOnly.map((d) => d.id), [101]);
 
   // Keyword + Department + Owner
-  const financeMarcus = rankSearchResults(docs, viewer, 'migration', {
+  const financeMagesh = rankSearchResults(docs, viewer, 'migration', {
     department: 'Finance',
-    ownerName: 'Marcus',
+    ownerName: 'Magesh',
   });
-  assert.deepEqual(financeMarcus.map((d) => d.id), [102]);
+  assert.deepEqual(financeMagesh.map((d) => d.id), [102]);
 
   // Uploaded Date (createdAt) vs Last Modified (updatedAt)
   const uploadedNov = rankSearchResults(docs, viewer, '', {
@@ -551,7 +609,7 @@ test('evaluateRetrievalRelevance blocks unrelated queries below threshold and pa
       department: 'Legal',
       docType: 'policy',
       ownerUid: 'u1',
-      ownerName: 'Priya Nair',
+      ownerName: 'Iyda Mol',
       status: 'published',
       accessLevel: 'public',
       allowedDepartments: [],
@@ -579,5 +637,214 @@ test('evaluateRetrievalRelevance blocks unrelated queries below threshold and pa
   assert.equal(unrelatedEval.matchedSources.length, 0);
 });
 
+test('rankSearchResults and evaluateRetrievalRelevance prioritize real financial case studies over internal governance decks', () => {
+  const docs = [
+    {
+      id: 80,
+      title: 'MANAGEMENT REVIEW  ·  DECEMBER 2026',
+      summary: 'Internal rollout plan to organize pitch decks, case studies, and financial controls.',
+      content: 'Content governance rollout plan for pitch decks, case studies, and templates.',
+      sourceApp: 'knowledge_library',
+      categoryId: 1,
+      country: 'Global',
+      industry: 'Cross-Industry',
+      department: 'Operations',
+      docType: 'pitch_deck',
+      ownerUid: 'u1',
+      ownerName: 'Sridhar Mani Rao',
+      status: 'published',
+      accessLevel: 'public',
+      allowedDepartments: [],
+      tags: ['governance', 'rollout'],
+      embedding: [],
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+    {
+      id: 88,
+      title: 'Data Lake Case Studies',
+      summary: 'Proposal for implementing a retail data lake for Lynk.',
+      content: 'Retail analytics data lake proposal and pricing for Lynk.',
+      sourceApp: 'knowledge_library',
+      categoryId: 1,
+      country: 'Singapore',
+      industry: 'Banking & Finance',
+      department: 'Sales',
+      docType: 'case_study',
+      ownerUid: 'u1',
+      ownerName: 'Ajay Samuel A',
+      status: 'approved',
+      accessLevel: 'public',
+      allowedDepartments: [],
+      tags: ['data lake', 'analytics'],
+      embedding: [],
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+    {
+      id: 19,
+      title: 'Case Study: Tier-1 ASEAN Bank Core Cloud Migration',
+      summary: 'Delivery fact-checked case study migrating 48 banking workloads with 34% savings.',
+      content: '# Case Study: Tier-1 ASEAN Bank Core Cloud Migration\n48 banking workloads migrated with zero downtime.',
+      sourceApp: 'knowledge_library',
+      categoryId: 1,
+      country: 'Singapore',
+      industry: 'Banking & Finance',
+      department: 'Delivery',
+      docType: 'case_study',
+      ownerUid: 'u1',
+      ownerName: 'Magesh Kumar Selvaraj',
+      status: 'published',
+      accessLevel: 'public',
+      allowedDepartments: [],
+      tags: ['bank', 'migration'],
+      embedding: [],
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+    {
+      id: 112,
+      title: '1CloudHub Five Star GenAI Success Stories',
+      summary: 'GenAI across the loan lifecycle at Five Star Business Finance across 250+ branches.',
+      content: 'Five Star Business Finance NBFC loan lifecycle GenAI automation on Amazon Bedrock.',
+      sourceApp: 'knowledge_library',
+      categoryId: 1,
+      country: 'India',
+      industry: 'Banking & Finance',
+      department: 'Presales',
+      docType: 'pitch_deck',
+      ownerUid: 'u1',
+      ownerName: 'Ajay Samuel A',
+      status: 'approved',
+      accessLevel: 'public',
+      allowedDepartments: [],
+      tags: ['genai', 'nbfc', 'loan'],
+      embedding: [],
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+  ];
+  const viewer = { uid: 'u2', role: 'sales', department: 'Sales' };
 
+  for (const query of ['financial case studies', 'give me financial case studies', 'finance case studies']) {
+    const ranked = rankSearchResults(docs, viewer, query);
+    const relevance = evaluateRetrievalRelevance({ query, ranked });
+    assert.equal(relevance.sufficient, true, `Expected sufficient relevance for "${query}"`);
+    const topIds = relevance.matchedSources.map((d) => d.id);
+    assert.ok(topIds.includes(19), `Expected bank case study #19 in matched sources for "${query}", got ${topIds}`);
+    assert.ok(topIds.includes(112), `Expected Five Star #112 in matched sources for "${query}", got ${topIds}`);
+    assert.ok(!topIds.includes(80), `Expected internal management review #80 excluded for "${query}"`);
+    assert.ok(!topIds.includes(88), `Expected non-financial #88 excluded for "${query}"`);
+  }
+});
 
+test('extractRelevantExcerpt extracts financial slide sections from large multi-industry decks', () => {
+  const multiIndustryDeck = [
+    '[Slide 1]\nSuccess stories by industry\n42 customer stories across 8 industries.',
+    '[Slide 2]\nTable of Contents\n01 Financial services\n02 Healthcare\n03 Manufacturing',
+    '[Slide 3]\n01 Financial services and insurance\nFive Star Business Finance, AXS, CreditMantri, Fincare Small Finance Bank.',
+    '[Slide 4]\nFinancial services and insurance · Five Star Business Finance\nRBI-regulated NBFC across 547 branches exiting owned data centres onto AWS.',
+    '[Slide 16]\n03 Manufacturing and automotive\nPlant modernization and ERP telemetry workloads.',
+    '[Slide 27]\n05 Transport and logistics\nFleet and port routing dashboards.',
+  ].join('\n\n');
+
+  const excerpt = extractRelevantExcerpt(multiIndustryDeck, 'financial case studies', 320);
+  assert.match(excerpt, /Five Star Business Finance/);
+  assert.doesNotMatch(excerpt, /Manufacturing and automotive/);
+});
+
+import {
+  broadenRetrievalSearch,
+  classifyConversationTurn,
+  detectSourceConflictsAndVersions,
+} from './knowledgeEngine.ts';
+
+test('classifyConversationTurn distinguishes greetings, clarifying prompts, follow-ups, and specific queries', () => {
+  const greeting = classifyConversationTurn('Hi there! What can you help me with?');
+  assert.equal(greeting.kind, 'greeting_or_chitchat');
+
+  const vagueSingle = classifyConversationTurn('policy', []);
+  assert.equal(vagueSingle.kind, 'clarification_needed');
+  assert.ok(vagueSingle.clarifyingQuestions.length >= 1);
+
+  const danglingRef = classifyConversationTurn('summarize that', []);
+  assert.equal(danglingRef.kind, 'clarification_needed');
+
+  const followUpWithContext = classifyConversationTurn('summarize that', [
+    { role: 'user', content: 'Find the APAC data residency policy' },
+    { role: 'assistant', content: 'Here is the APAC data residency policy...' },
+  ]);
+  assert.equal(followUpWithContext.kind, 'specific_query');
+
+  const domainQuery = classifyConversationTurn('What financial case studies do we have?');
+  assert.equal(domainQuery.kind, 'specific_query');
+});
+
+test('broadenRetrievalSearch discovers relevant docs via broadened sub-terms while excluding unrelated noise', () => {
+  const docs = [
+    {
+      id: 201,
+      title: 'Enterprise Disaster Recovery & Failover Standard',
+      summary: 'Multi-region RPO/RTO targets and annual DR drill checklist.',
+      content: 'Tier-1 banking workloads require 15 minutes RTO and automated failover testing across AZs.',
+      sourceApp: 'confluence',
+      categoryId: 1,
+      country: 'Singapore',
+      industry: 'Banking & Finance',
+      department: 'Engineering',
+      docType: 'policy',
+      ownerUid: 'u1',
+      ownerName: 'Magesh Kumar Selvaraj',
+      status: 'published',
+      verificationStatus: 'verified',
+      accessLevel: 'public',
+      allowedDepartments: [],
+      tags: ['dr', 'rto', 'failover'],
+      embedding: [],
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+  ];
+  const viewer = { uid: 'u2', role: 'viewer', department: 'Sales' };
+
+  const hits = broadenRetrievalSearch({
+    docs,
+    user: viewer,
+    query: 'business continuity recovery procedures failover drills',
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].id, 201);
+
+  const nonsense = broadenRetrievalSearch({
+    docs,
+    user: viewer,
+    query: 'quantum submarine recipe on Mars',
+  });
+  assert.equal(nonsense.length, 0);
+});
+
+test('detectSourceConflictsAndVersions flags conflicting metrics and draft vs published differences', () => {
+  const report = detectSourceConflictsAndVersions([
+    {
+      id: 301,
+      title: 'Incident Escalation & P1 SLA Policy',
+      status: 'published',
+      country: 'Global',
+      currentVersion: 3,
+      assetKey: 'sla-policy',
+      summary: 'Published master SLA policy.',
+      content: 'Priority P1 incidents require response within 15 minutes and escalation in 30 minutes.',
+    },
+    {
+      id: 302,
+      title: 'Incident Escalation & P1 SLA Policy — APAC Draft',
+      status: 'in_review',
+      country: 'Singapore',
+      currentVersion: 4,
+      assetKey: 'sla-policy',
+      summary: 'Proposed regional update.',
+      content: 'Priority P1 incidents require response within 30 minutes and escalation in 60 minutes.',
+    },
+  ]);
+
+  assert.equal(report.hasConflicts, true);
+  assert.ok(report.conflictNotes.length >= 1);
+  assert.ok(report.recencyNotes.length >= 1);
+  assert.match(report.summaryText, /SOURCE #301/);
+  assert.match(report.summaryText, /SOURCE #302/);
+});

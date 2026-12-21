@@ -29,7 +29,8 @@ export function getApprovalQueueCounts(
   let rejectedNeedsRevision = 0;
   let draft = 0;
 
-  for (const doc of documents) {
+  for (const doc of documents || []) {
+    if (!doc) continue;
     if (doc.status === 'in_review') {
       inReview += 1;
     } else if (doc.status === 'approved') {
@@ -57,9 +58,15 @@ export function upsertDocumentById<T extends { id: number }>(
   list: ReadonlyArray<T>,
   updated: T,
 ): T[] {
-  const exists = list.some((item) => item.id === updated.id);
-  if (exists) {
-    return list.map((item) => (item.id === updated.id ? updated : item));
+  const safeList = Array.isArray(list)
+    ? list.filter((item): item is T => Boolean(item && typeof item.id === 'number'))
+    : [];
+  if (!updated || typeof updated.id !== 'number') {
+    return safeList;
   }
-  return [updated, ...list];
+  const exists = safeList.some((item) => item.id === updated.id);
+  if (exists) {
+    return safeList.map((item) => (item.id === updated.id ? updated : item));
+  }
+  return [updated, ...safeList];
 }

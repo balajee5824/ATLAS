@@ -72,18 +72,30 @@ export async function parseUploadedFileContent(file: File): Promise<ParsedDocRes
     }
   }
 
-  if (ext === 'xlsx' || ext === 'xls') {
+  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+      const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
       const sheets: Array<{ name: string; headers: string[]; rows: string[][] }> = [];
 
       for (const sheetName of workbook.SheetNames) {
         const worksheet = workbook.Sheets[sheetName];
-        const jsonData = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1 });
-        const rawHeaders = (jsonData[0] as unknown[]) || ['Column A', 'Column B', 'Column C'];
-        const headers = rawHeaders.map((h) => String(h ?? ''));
-        const rows = jsonData.slice(1, 200).map((r) => (Array.isArray(r) ? r.map((cell) => String(cell ?? '')) : []));
+        const jsonData = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
+          header: 1,
+          raw: false,
+          defval: '',
+        });
+        const nonEmptyRows = jsonData.filter(
+          (r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim() !== ''),
+        );
+        const rawHeaders = (nonEmptyRows[0] as unknown[]) || ['Column A', 'Column B', 'Column C'];
+        const headers = rawHeaders.map((h, i) => {
+          const val = String(h ?? '').trim();
+          return val || `Col ${i + 1}`;
+        });
+        const rows = nonEmptyRows
+          .slice(1, 500)
+          .map((r) => (Array.isArray(r) ? r.map((cell) => String(cell ?? '')) : []));
 
         sheets.push({
           name: sheetName,
@@ -98,7 +110,10 @@ export async function parseUploadedFileContent(file: File): Promise<ParsedDocRes
         title,
         content: fullExtracted.text || `# Spreadsheet Workbook: ${file.name}`,
         docType: 'spreadsheet',
-        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        mimeType:
+          ext === 'csv'
+            ? 'text/csv'
+            : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         sheets,
       };
     } catch {

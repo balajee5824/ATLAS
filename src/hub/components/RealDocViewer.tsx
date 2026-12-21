@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowLeft,
+  BarChart3,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -10,9 +11,11 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Search,
+  StickyNote,
   ZoomIn,
   ZoomOut,
   ExternalLink,
+  Maximize2,
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -24,25 +27,22 @@ import DOMPurify from 'dompurify';
 import type { HubDocument } from '../types';
 import { getDemoFileData } from '../lib/demoStorage';
 import { authFetch, isSessionExpiredError } from '../../lib/firebase';
-import $ from 'jquery';
-import { installJQueryPlugin } from '@meshesha/pptxjs/jquery';
-installJQueryPlugin($);
+import { PptxViewer } from '@meshesha/pptxjs';
 import '@meshesha/pptxjs/style.css';
 import { GleanLogoMark } from './GleanBrand';
 import { DocumentChatPanel } from './DocumentChatPanel';
 import { DocumentAnnotationsPanel } from './DocumentAnnotationsPanel';
-import { extractPptxFullText, extractSpreadsheetFullText } from '../../utils/extractDocumentText';
+import {
+  extractExcelVisualsMetadata,
+  extractOle2ReadableText,
+  extractPptxFullText,
+  extractSpreadsheetFullText,
+  isOle2Binary,
+  type ExtractedChartSummary,
+} from '../../utils/extractDocumentText';
 import { computeFitToWidthScale, sanitizeExcelSheetData } from '../../utils/viewerLayout';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-
-function renderPptxSlide(containerEl: HTMLElement, pptxFileUrl: string) {
-  $(containerEl).pptxToHtml({
-    pptxFileUrl: pptxFileUrl,
-    slideMode: false,
-    keyBoardShortCut: false,
-  });
-}
 
 interface PdfPageCanvasProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
@@ -157,8 +157,10 @@ interface RealDocViewerProps {
   sessionVersion?: number;
   initialChatOpen?: boolean;
   autoSummarize?: boolean;
+  embedded?: boolean;
+  onExpandFullscreen?: () => void;
   onRequireSignIn?: () => void;
-  onClose: () => void;
+  onClose?: () => void;
   onDownload: () => void;
 }
 
@@ -171,6 +173,8 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
   sessionVersion = 0,
   initialChatOpen = false,
   autoSummarize = false,
+  embedded = false,
+  onExpandFullscreen,
   onRequireSignIn,
   onClose,
   onDownload,
@@ -243,6 +247,14 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     height: 1056,
   });
   const [excelSheets, setExcelSheets] = useState<Array<{ name: string; headers: string[]; rows: string[][] }>>([]);
+  const [excelVisuals, setExcelVisuals] = useState<{
+    charts: ExtractedChartSummary[];
+    drawingTexts: string[];
+    comments: string[];
+  } | null>(null);
+  const [pptxParsedSlides, setPptxParsedSlides] = useState<Array<{ num: number; text: string; notes: string }>>([]);
+  const [pptxRenderFallback, setPptxRenderFallback] = useState<boolean>(false);
+  const [showSpeakerNotes, setShowSpeakerNotes] = useState<boolean>(false);
   const [activeSheet, setActiveSheet] = useState<number>(0);
   const [sheetSearch, setSheetSearch] = useState<string>('');
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -255,7 +267,6 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
   const docxContainerRef = useRef<HTMLDivElement>(null);
   const docxRenderedDocIdRef = useRef<string | null>(null);
   const pptxContainerRef = useRef<HTMLDivElement>(null);
-  const pptxRenderedDocIdRef = useRef<string | null>(null);
   const programmaticScrollUntilRef = useRef<number>(0);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 960,
@@ -336,6 +347,10 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     setDocxBuffer(null);
     setSourceBuffer(null);
     setExcelSheets([]);
+    setExcelVisuals(null);
+    setPptxParsedSlides([]);
+    setPptxRenderFallback(false);
+    setShowSpeakerNotes(false);
     setActiveSheet(0);
     setSheetSearch('');
     setImageUrl(null);
@@ -343,12 +358,26 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     setErrorMessage(null);
     setErrorNeedsAuth(false);
     setEffectiveFileUrl('');
-    pptxRenderedDocIdRef.current = null;
     docxRenderedDocIdRef.current = null;
     if (initialChatOpen) {
       setChatOpen(true);
     }
   }, [versionKey, initialChatOpen]);
+
+  // Reclaim PDF.js worker/document memory when switching documents or unmounting
+  useEffect(() => {
+    const activePdf = pdfDoc;
+    return () => {
+      if (activePdf) {
+        const destroyFn = (activePdf as unknown as { destroy?: () => Promise<void> }).destroy;
+        if (typeof destroyFn === 'function') {
+          destroyFn.call(activePdf).catch(() => {});
+        } else {
+          activePdf.cleanup?.();
+        }
+      }
+    };
+  }, [pdfDoc]);
 
   useEffect(() => {
     if (sessionVersion !== lastSessionVersionRef.current) {
@@ -368,58 +397,89 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!loading && !forceTextFallback && fileFormat === 'ppt' && pptxContainerRef.current && effectiveFileUrl) {
-      if (pptxRenderedDocIdRef.current !== versionKey) {
-        pptxRenderedDocIdRef.current = versionKey;
-        const container = pptxContainerRef.current;
-        const prevViewer = $(container).data('pptxjs-viewer');
-        if (prevViewer && typeof prevViewer.destroy === 'function') {
-          try {
-            prevViewer.destroy();
-          } catch {
-            // ignore teardown error
-          }
-        }
-        container.innerHTML = '';
-        renderPptxSlide(container, effectiveFileUrl);
+    if (loading || forceTextFallback || pptxRenderFallback || fileFormat !== 'ppt' || !pptxContainerRef.current) return;
+    if (!sourceBuffer || sourceBuffer.byteLength === 0) return;
 
-        const viewer = $(container).data('pptxjs-viewer');
-        if (viewer) {
-          // RealDocViewer drives fit-to-width scaling via --atlas-pptx-scale and a RAF-scheduled ResizeObserver
-          viewer.resizeObserver?.disconnect?.();
-          viewer.on('error', ({ error }: any) => {
-            console.error('pptxjs render error:', error);
-            setParseError(true);
-            setErrorMessage(error instanceof Error ? error.message : 'Failed to render PowerPoint presentation.');
-          });
-          viewer.on('load', ({ presentation }: any) => {
-            const w = presentation?.width || 960;
-            const h = presentation?.height || 540;
-            setNativeSlideSize({ width: w, height: h });
-
-            const renderedSlides = getRenderedPptxSlides();
-            const count = presentation?.slides?.length || renderedSlides.length;
-            if (count > 0) {
-              setTotalPages(count);
-            }
-
-            // Populate AI Q&A context from rendered slides only if full XML slide+notes extraction wasn't already loaded
-            if (renderedSlides.length > 0) {
-              setExtractedContext((prev) => {
-                if (prev && prev.length > 100) return prev;
-                const texts: string[] = [];
-                renderedSlides.forEach((el, idx) => {
-                  const text = (el.innerText || '').trim();
-                  if (text) texts.push(`[Slide ${idx + 1}]\n${text}`);
-                });
-                return texts.length > 0 ? texts.join('\n\n') : prev;
-              });
-            }
-          });
-        }
-      }
+    if (isOle2Binary(sourceBuffer)) {
+      const legacyText = extractOle2ReadableText(sourceBuffer);
+      setTextContent(legacyText || effectiveContent);
+      setExtractedContext((prev) => prev || legacyText || effectiveContent);
+      setForceTextFallback(true);
+      return;
     }
-  }, [loading, forceTextFallback, fileFormat, versionKey, effectiveFileUrl, getRenderedPptxSlides]);
+
+    let active = true;
+    let reportedError = false;
+    const container = pptxContainerRef.current;
+    container.innerHTML = '';
+
+    const viewer = new PptxViewer(container, {
+      mode: 'list',
+      scale: 'fit',
+      keyboard: false,
+      showProgress: false,
+    });
+
+    // RealDocViewer drives fit-to-width scaling via --atlas-pptx-scale and a RAF-scheduled ResizeObserver
+    (viewer as unknown as { resizeObserver?: { disconnect?: () => void } }).resizeObserver?.disconnect?.();
+
+    const handleRenderFailure = (err: unknown) => {
+      if (!active || reportedError) return;
+      reportedError = true;
+      console.warn('pptxjs render warning, checking extracted fallback:', err);
+      if (pptxParsedSlides.length > 0 || (effectiveContent && effectiveContent.trim().length > 40)) {
+        setPptxRenderFallback(true);
+        return;
+      }
+      setParseError(true);
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to render PowerPoint presentation.');
+    };
+
+    viewer.on('error', ({ error }) => {
+      handleRenderFailure(error);
+    });
+
+    viewer.on('load', ({ presentation }) => {
+      if (!active) return;
+      const w = presentation?.width || 960;
+      const h = presentation?.height || 540;
+      setNativeSlideSize({ width: w, height: h });
+
+      const renderedSlides = getRenderedPptxSlides();
+      const count = presentation?.slides?.length || renderedSlides.length;
+      if (count > 0) {
+        setTotalPages(count);
+      } else if (pptxParsedSlides.length > 0) {
+        setPptxRenderFallback(true);
+      }
+
+      // Populate AI Q&A context from rendered slides only if full XML slide+notes extraction wasn't already loaded
+      if (renderedSlides.length > 0) {
+        setExtractedContext((prev) => {
+          if (prev && prev.length > 100) return prev;
+          const texts: string[] = [];
+          renderedSlides.forEach((el, idx) => {
+            const text = (el.innerText || '').trim();
+            if (text) texts.push(`[Slide ${idx + 1}]\n${text}`);
+          });
+          return texts.length > 0 ? texts.join('\n\n') : prev;
+        });
+      }
+    });
+
+    // Load directly from an in-memory ArrayBuffer copy so pptxjs never fetches a revokable blob: URL
+    viewer.load(sourceBuffer.slice(0)).catch(handleRenderFailure);
+
+    return () => {
+      active = false;
+      try {
+        viewer.destroy();
+      } catch {
+        // ignore teardown error
+      }
+      container.innerHTML = '';
+    };
+  }, [loading, forceTextFallback, pptxRenderFallback, fileFormat, versionKey, sourceBuffer, pptxParsedSlides.length, effectiveContent, getRenderedPptxSlides]);
 
   // Sync rendered PPTX slide dimensions & count as pptxjs appends slides naturally
   useEffect(() => {
@@ -482,9 +542,18 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
   useEffect(() => {
     let active = true;
     if (loading || forceTextFallback || fileFormat !== 'word' || !docxContainerRef.current || !docxBuffer) return;
-    if (docxRenderedDocIdRef.current === versionKey) return;
+    const renderKey = `${versionKey}:${reloadNonce}`;
+    if (docxRenderedDocIdRef.current === renderKey) return;
 
-    docxRenderedDocIdRef.current = versionKey;
+    if (isOle2Binary(docxBuffer)) {
+      const legacyText = extractOle2ReadableText(docxBuffer);
+      setTextContent(legacyText || effectiveContent);
+      setExtractedContext((prev) => prev || legacyText || effectiveContent);
+      setForceTextFallback(true);
+      return;
+    }
+
+    docxRenderedDocIdRef.current = renderKey;
     const container = docxContainerRef.current;
     let sectionResizeObserver: ResizeObserver | null = null;
     let docxResizeRafId: number | null = null;
@@ -633,7 +702,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     const renderMammothFallback = async (buf: ArrayBuffer) => {
       const result = await mammoth.convertToHtml({ arrayBuffer: buf.slice(0) });
       const rawHtml = result.value?.trim()
-        ? DOMPurify.sanitize(result.value)
+        ? DOMPurify.sanitize(result.value, { ADD_DATA_URI_TAGS: ['img'] })
         : `<p>${(doc.content || doc.title || 'Empty Word document').replace(/</g, '&lt;')}</p>`;
       container.innerHTML =
         `<div class="docx-wrapper"><section class="docx" style="width: 816px; padding: 40px 52px;"><article class="docx-mammoth-fallback">${rawHtml}</article></section></div>`;
@@ -642,22 +711,30 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     const runRender = async () => {
       try {
         container.innerHTML = '';
-        const preparedBuffer = await normalizeDocxArchive(docxBuffer);
-        if (!active) return;
+        const docxOptions = {
+          inWrapper: true,
+          ignoreWidth: false,
+          ignoreHeight: true,
+          breakPages: true,
+          renderHeaders: true,
+          renderFooters: true,
+        };
 
         try {
-          await docxPreview.renderAsync(preparedBuffer.slice(0), container, undefined, {
-            inWrapper: true,
-            ignoreWidth: false,
-            ignoreHeight: true,
-            breakPages: true,
-            renderHeaders: true,
-            renderFooters: true,
-          });
-        } catch (primaryErr) {
-          console.warn('docx-preview failed, using mammoth HTML fallback:', primaryErr);
+          // Render directly first to avoid unnecessary zip cloning/repacking on large DOCX files (e.g. 15-30 MB)
+          await docxPreview.renderAsync(docxBuffer, container, undefined, docxOptions);
+        } catch (firstErr) {
           if (!active) return;
-          await renderMammothFallback(docxBuffer);
+          try {
+            const preparedBuffer = await normalizeDocxArchive(docxBuffer);
+            if (!active) return;
+            container.innerHTML = '';
+            await docxPreview.renderAsync(preparedBuffer, container, undefined, docxOptions);
+          } catch (primaryErr) {
+            console.warn('docx-preview failed, using mammoth HTML fallback:', firstErr, primaryErr);
+            if (!active) return;
+            await renderMammothFallback(docxBuffer);
+          }
         }
 
         if (!active) return;
@@ -666,6 +743,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
       } catch (err) {
         console.error('DOCX render error:', err);
         if (!active) return;
+        docxRenderedDocIdRef.current = null;
         setParseError(true);
         setErrorMessage(err instanceof Error ? err.message : 'DOCX rendering failed.');
       }
@@ -675,10 +753,11 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
 
     return () => {
       active = false;
+      docxRenderedDocIdRef.current = null;
       sectionResizeObserver?.disconnect();
       if (docxResizeRafId !== null) window.cancelAnimationFrame(docxResizeRafId);
     };
-  }, [loading, forceTextFallback, fileFormat, versionKey, effectiveContent, effectiveTitle, docxBuffer]);
+  }, [loading, forceTextFallback, fileFormat, versionKey, reloadNonce, effectiveContent, effectiveTitle, docxBuffer, doc.content, doc.title]);
 
   // Observe outer shared viewer frame dimensions (handles window resize & sidebar toggle)
   useEffect(() => {
@@ -798,6 +877,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
             }
             const responseMime = (res.headers.get('content-type') || '').split(';')[0].trim();
             localBuffer = await res.arrayBuffer();
+            if (!active) return;
             if (localBuffer && localBuffer.byteLength > 0) {
               const resolvedMime =
                 (responseMime && responseMime !== 'application/octet-stream' ? responseMime : '') ||
@@ -851,8 +931,10 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                 : '/assets/sample-docs/1CH-Master-Company-Pitch-Deck-v4.pptx';
             }
             const sampleRes = await fetch(samplePath).catch(() => null);
+            if (!active) return;
             if (sampleRes && sampleRes.ok) {
               localBuffer = await sampleRes.arrayBuffer();
+              if (!active) return;
             }
           }
 
@@ -916,8 +998,11 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
         // 1. Image Renderer
         if (fileFormat === 'image') {
           setLoadingStage('Loading image...');
+          if (!fileUrl) {
+            throw new Error('Image binary is unavailable on the server. Please retry or upload a new version.');
+          }
           if (active) {
-            setImageUrl(fileUrl || rawFileUrl);
+            setImageUrl(fileUrl);
             setTotalPages(1);
             setCurrentPage(1);
             setExtractedContext(`[Image Asset: ${effectiveTitle}]`);
@@ -926,28 +1011,66 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           return;
         }
 
-        // 2. PPTX Renderer using pptxjs
+        // 2. PPTX Renderer using PptxViewer (loaded directly from in-memory ArrayBuffer)
         if (fileFormat === 'ppt') {
           setLoadingStage('Loading PowerPoint presentation...');
           let pptBuf = localBuffer;
           if (!pptBuf || pptBuf.byteLength === 0) {
-            const sampleName = /Gen.*AI|AWS/i.test(doc.title) ? 'Gen-AI-Led-Transformation-on-AWS.pptx' : '1CH-Master-Company-Pitch-Deck-v4.pptx';
-            const sampleRes = await fetch(`/assets/sample-docs/${sampleName}`).catch(() => null);
-            if (sampleRes && sampleRes.ok) {
-              pptBuf = await sampleRes.arrayBuffer();
-            } else {
-              pptBuf = new ArrayBuffer(0);
+            if (!isServerDoc || previewMode) {
+              const sampleName = /Gen.*AI|AWS/i.test(doc.title)
+                ? 'Gen-AI-Led-Transformation-on-AWS.pptx'
+                : '1CH-Master-Company-Pitch-Deck-v4.pptx';
+              const sampleRes = await fetch(`/assets/sample-docs/${sampleName}`).catch(() => null);
+              if (!active) return;
+              if (sampleRes && sampleRes.ok) {
+                pptBuf = await sampleRes.arrayBuffer();
+                if (!active) return;
+              }
+              if (pptBuf && pptBuf.byteLength > 0 && active) {
+                setSourceBuffer(pptBuf);
+              }
             }
-            if (active && pptBuf) setSourceBuffer(pptBuf);
           }
 
-          // Extract full text of every slide + speaker notes from the PPTX zip immediately so AI Summary & Q&A have the whole deck
+          if (!pptBuf || pptBuf.byteLength === 0) {
+            if (effectiveContent && effectiveContent.trim().length > 20) {
+              if (active) {
+                setForceTextFallback(true);
+                setOriginalFileMissing(true);
+                setTextContent(effectiveContent);
+                setExtractedContext(effectiveContent);
+                setTotalPages(1);
+                setCurrentPage(1);
+                setLoading(false);
+              }
+              return;
+            }
+            throw new Error('PowerPoint source file is empty or missing.');
+          }
+
+          // Extract full text of every slide + speaker notes from the PPTX zip immediately
           let fullDeckText = '';
           let extractedSlideCount = 1;
+          const parsedSlideEntries: Array<{ num: number; text: string; notes: string }> = [];
           if (pptBuf && pptBuf.byteLength > 0) {
             try {
               const parsedDeck = await extractPptxFullText(pptBuf);
-              if (parsedDeck.text) fullDeckText = parsedDeck.text;
+              if (parsedDeck.text) {
+                fullDeckText = parsedDeck.text;
+                const blocks = fullDeckText.split(/\n{2,}(?=\[Slide \d+\])/);
+                blocks.forEach((blk, idx) => {
+                  const slideMatch = blk.match(/^\[Slide (\d+)\]\n?([\s\S]*)$/);
+                  if (!slideMatch) return;
+                  const num = Number(slideMatch[1]) || idx + 1;
+                  const bodyAndNotes = slideMatch[2] || '';
+                  const notesSplit = bodyAndNotes.split(/\n\[Speaker Notes — Slide \d+\]\n?/);
+                  parsedSlideEntries.push({
+                    num,
+                    text: (notesSplit[0] || '').trim(),
+                    notes: (notesSplit[1] || '').trim(),
+                  });
+                });
+              }
               if (parsedDeck.pageCount > 0) extractedSlideCount = parsedDeck.pageCount;
             } catch (err) {
               console.warn('PPTX full-text extraction fallback:', err);
@@ -956,6 +1079,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
 
           if (active) {
             if (fullDeckText) setExtractedContext(fullDeckText);
+            setPptxParsedSlides(parsedSlideEntries);
             setTotalPages(extractedSlideCount);
             setCurrentPage(1);
             setLoading(false);
@@ -963,27 +1087,46 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           return;
         }
 
-        // 3. XLSX Renderer using SheetJS
+        // 3. XLSX Renderer using SheetJS + chart/drawing/comment extraction
         if (fileFormat === 'excel') {
           setLoadingStage('Parsing spreadsheet workbook...');
           let xlBuf = localBuffer;
           if (!xlBuf || xlBuf.byteLength === 0) {
-            const sampleRes = await fetch(SAMPLE_EXCEL_URL).catch(() => null);
-            if (sampleRes && sampleRes.ok) {
-              xlBuf = await sampleRes.arrayBuffer();
-            } else {
-              throw new Error('XLSX source buffer missing or corrupted.');
+            if (!isServerDoc || previewMode) {
+              const sampleRes = await fetch(SAMPLE_EXCEL_URL).catch(() => null);
+              if (sampleRes && sampleRes.ok) {
+                xlBuf = await sampleRes.arrayBuffer();
+              }
+              if (active && xlBuf) setSourceBuffer(xlBuf);
             }
-            if (active && xlBuf) setSourceBuffer(xlBuf);
+          }
+          if (!xlBuf || xlBuf.byteLength === 0) {
+            if (effectiveContent && effectiveContent.trim().length > 20) {
+              if (active) {
+                setForceTextFallback(true);
+                setOriginalFileMissing(true);
+                setTextContent(effectiveContent);
+                setExtractedContext(effectiveContent);
+                setTotalPages(1);
+                setCurrentPage(1);
+                setLoading(false);
+              }
+              return;
+            }
+            throw new Error('Spreadsheet source file is empty or missing.');
           }
 
-          const wb = XLSX.read(xlBuf, { type: 'array' });
+          const wb = XLSX.read(xlBuf, { type: 'array', cellDates: true });
           const sheets: Array<{ name: string; headers: string[]; rows: string[][] }> = [];
           const contextParts: string[] = [];
 
           for (const sName of wb.SheetNames) {
             const ws = wb.Sheets[sName];
-            const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1 });
+            const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+              header: 1,
+              raw: false,
+              defval: '',
+            });
             const { headers, rows: bodyRows } = sanitizeExcelSheetData(rawRows);
             sheets.push({
               name: sName,
@@ -1002,14 +1145,20 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
             throw new Error('No worksheets found in spreadsheet.');
           }
 
-          if (active) {
-            setExcelSheets(sheets);
-            setTotalPages(sheets.length);
-            setActiveSheet(0);
-            const fullSheetText = extractSpreadsheetFullText(xlBuf).text;
-            setExtractedContext(fullSheetText || contextParts.join('\n\n'));
-            setLoading(false);
-          }
+          const visuals = await extractExcelVisualsMetadata(xlBuf).catch(() => ({
+            charts: [],
+            drawingTexts: [],
+            comments: [],
+          }));
+          if (!active) return;
+
+          setExcelSheets(sheets);
+          setExcelVisuals(visuals);
+          setTotalPages(sheets.length);
+          setActiveSheet(0);
+          const fullSheetText = extractSpreadsheetFullText(xlBuf).text;
+          setExtractedContext(fullSheetText || contextParts.join('\n\n'));
+          setLoading(false);
           return;
         }
 
@@ -1018,24 +1167,46 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           setLoadingStage('Rendering DOCX document...');
           let docBuf = localBuffer;
           if (!docBuf || docBuf.byteLength === 0) {
-            const sampleRes = await fetch('/assets/sample-docs/1CH-Standard-Mutual-NDA-2026-v3.docx').catch(() => null);
-            if (sampleRes && sampleRes.ok) {
-              docBuf = await sampleRes.arrayBuffer();
-            } else {
-              throw new Error('DOCX source buffer missing or corrupted.');
+            if (!isServerDoc || previewMode) {
+              const sampleRes = await fetch('/assets/sample-docs/1CH-Standard-Mutual-NDA-2026-v3.docx').catch(() => null);
+              if (sampleRes && sampleRes.ok) {
+                docBuf = await sampleRes.arrayBuffer();
+              }
+              if (active && docBuf) setSourceBuffer(docBuf);
             }
-            if (active && docBuf) setSourceBuffer(docBuf);
+          }
+          if (!docBuf || docBuf.byteLength === 0) {
+            if (effectiveContent && effectiveContent.trim().length > 20) {
+              if (active) {
+                setForceTextFallback(true);
+                setOriginalFileMissing(true);
+                setTextContent(effectiveContent);
+                setExtractedContext(effectiveContent);
+                setTotalPages(1);
+                setCurrentPage(1);
+                setLoading(false);
+              }
+              return;
+            }
+            throw new Error('Word document source file is empty or missing.');
           }
 
-          const rawText = await mammoth
-            .extractRawText({ arrayBuffer: docBuf })
-            .catch(() => ({ value: doc.content || doc.title }));
+          const preExtractedText = (effectiveContent || doc.content || '').trim();
+          const shouldSkipBlockingMammoth =
+            embedded || (preExtractedText.length > 80 && !isOle2Binary(docBuf));
+          const rawText = isOle2Binary(docBuf)
+            ? { value: extractOle2ReadableText(docBuf) || preExtractedText || doc.title }
+            : shouldSkipBlockingMammoth
+              ? { value: preExtractedText || doc.title }
+              : await mammoth
+                  .extractRawText({ arrayBuffer: docBuf })
+                  .catch(() => ({ value: preExtractedText || doc.title }));
 
           if (active) {
             setDocxBuffer(docBuf);
             setTotalPages(1);
             setCurrentPage(1);
-            setExtractedContext(rawText.value || doc.content || doc.title);
+            setExtractedContext(rawText.value || preExtractedText || doc.title);
             setLoading(false);
           }
           return;
@@ -1045,13 +1216,28 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
         setLoadingStage('Rendering PDF pages...');
         let pdfBytes = localBuffer;
         if (!pdfBytes || pdfBytes.byteLength === 0) {
-          const res = await fetch('/assets/sample-docs/1CH-CS-ASEAN-Bank-Migration-v2.pdf').catch(() => null);
-          if (res && res.ok) {
-            pdfBytes = await res.arrayBuffer();
-          } else {
-            throw new Error('PDF source buffer missing or corrupted.');
+          if (!isServerDoc || previewMode) {
+            const res = await fetch('/assets/sample-docs/1CH-CS-ASEAN-Bank-Migration-v2.pdf').catch(() => null);
+            if (res && res.ok) {
+              pdfBytes = await res.arrayBuffer();
+            }
+            if (active && pdfBytes) setSourceBuffer(pdfBytes);
           }
-          if (active && pdfBytes) setSourceBuffer(pdfBytes);
+        }
+        if (!pdfBytes || pdfBytes.byteLength === 0) {
+          if (effectiveContent && effectiveContent.trim().length > 20) {
+            if (active) {
+              setForceTextFallback(true);
+              setOriginalFileMissing(true);
+              setTextContent(effectiveContent);
+              setExtractedContext(effectiveContent);
+              setTotalPages(1);
+              setCurrentPage(1);
+              setLoading(false);
+            }
+            return;
+          }
+          throw new Error('PDF source file is empty or missing.');
         }
 
         activeLoadingTask = pdfjsLib.getDocument({ data: new Uint8Array(pdfBytes.slice(0)) });
@@ -1217,8 +1403,9 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     return computeFitToWidthScale(baseWidth, nativeSlideSize.width || 960, zoom, 32);
   }, [fileFormat, scrollViewportWidth, stageSize.width, nativeSlideSize.width, zoom]);
 
-  // Slide navigation keyboard shortcuts for PPTX only (PDF & DOCX use native vertical scrolling)
+  // Slide navigation keyboard shortcuts for PPTX only in full-screen modal (PDF & DOCX use native vertical scrolling)
   useEffect(() => {
+    if (embedded) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
       if (fileFormat === 'ppt') {
@@ -1233,7 +1420,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [fileFormat, currentPage, goToPage]);
+  }, [embedded, fileFormat, currentPage, goToPage]);
 
   const handleDownload = () => {
     // Always route server-backed documents and historical versions through onDownload so download audit events & counts are recorded
@@ -1267,14 +1454,151 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
   const viewerNode = (
     <div
       ref={viewerRootRef}
-      className="atlas-app-shell workspace-theme fixed inset-0 z-50 bg-[#F3F4F6] flex flex-col animate-in fade-in duration-150 overflow-hidden"
+      data-testid={embedded ? 'inline-document-viewer' : 'fullscreen-document-viewer'}
+      className={
+        embedded
+          ? 'w-full h-[760px] min-h-[520px] max-h-[82vh] bg-[#F3F4F6] flex flex-col overflow-hidden'
+          : 'atlas-app-shell workspace-theme fixed inset-0 z-50 bg-[#F3F4F6] flex flex-col animate-in fade-in duration-150 overflow-hidden'
+      }
     >
       {/* Top Header Bar */}
+      {embedded ? (
+        <div className="min-h-11 px-3.5 py-2 bg-slate-50/95 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0 z-10">
+          <div className="flex items-center gap-2 shrink-0">
+            {fileFormat === 'ppt' && totalPages > 0 && (
+              <div className="flex items-center bg-white border border-slate-200 rounded-lg p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => goToPage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  title="Previous Slide"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <div className="px-2 font-medium text-slate-700 whitespace-nowrap tabular-nums">
+                  {currentPage} / {totalPages} {totalPages === 1 ? 'Slide' : 'Slides'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => goToPage(currentPage + 1)}
+                  disabled={currentPage >= totalPages}
+                  className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  title="Next Slide"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {(fileFormat === 'pdf' || fileFormat === 'word') && totalPages > 0 && (
+              <div className="flex items-center bg-white border border-slate-200 rounded-lg p-0.5 text-xs">
+                {totalPages > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => goToPage(currentPage - 1)}
+                    disabled={currentPage <= 1}
+                    className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    title="Previous Page"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <div className="px-2 font-medium text-slate-700 whitespace-nowrap tabular-nums">
+                  Page {currentPage} of {totalPages}
+                </div>
+                {totalPages > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => goToPage(currentPage + 1)}
+                    disabled={currentPage >= totalPages}
+                    className="p-1 rounded text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    title="Next Page"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {fileFormat === 'excel' && totalPages > 0 && (
+              <span className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 tabular-nums">
+                {totalPages} {totalPages === 1 ? 'Sheet' : 'Sheets'}
+              </span>
+            )}
+
+            {(fileFormat === 'image' || fileFormat === 'text') && (
+              <span className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700">
+                {fileFormat === 'image' ? 'Image Preview' : 'Document Preview'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {(fileFormat === 'pdf' || fileFormat === 'ppt' || fileFormat === 'word') && (
+              <div className="flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(50, z - 15))}
+                  className="p-1 rounded text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  title="Zoom Out"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(100)}
+                  className="text-xs font-medium text-slate-700 px-1.5 py-0.5 rounded hover:bg-slate-100 tabular-nums cursor-pointer"
+                  title="Reset to Fit Width"
+                >
+                  {zoom}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(250, z + 15))}
+                  className="p-1 rounded text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  title="Zoom In"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {fileFormat === 'ppt' && pptxParsedSlides.some((s) => s.notes) && (
+              <button
+                type="button"
+                onClick={() => setShowSpeakerNotes((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                  showSpeakerNotes
+                    ? 'bg-amber-50 border-amber-300 text-amber-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title="Toggle PowerPoint speaker notes"
+              >
+                <StickyNote className="w-3.5 h-3.5 text-amber-600" />
+                <span className="hidden sm:inline">Notes</span>
+              </button>
+            )}
+
+            {onExpandFullscreen && (
+              <button
+                type="button"
+                onClick={onExpandFullscreen}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer"
+                title="Open full-screen viewer with AI Q&A and Annotations"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-[#5B5BF5]" />
+                <span>Full Screen</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
       <header className="min-h-14 pt-[env(safe-area-inset-top)] py-2 sm:py-0 px-2.5 sm:px-4 atlas-topbar-glass border-b border-slate-200/80 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 shrink-0 z-20">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => onClose?.()}
             className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer flex items-center gap-1 text-xs font-medium shrink-0"
             title="Back to library"
           >
@@ -1376,6 +1700,21 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
 
         {/* Right Controls */}
         <div className="flex items-center gap-2 shrink-0">
+          {fileFormat === 'ppt' && pptxParsedSlides.some((s) => s.notes) && (
+            <button
+              type="button"
+              onClick={() => setShowSpeakerNotes((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                showSpeakerNotes
+                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+              title="Toggle PowerPoint speaker notes"
+            >
+              <StickyNote className="w-3.5 h-3.5 text-amber-600" />
+              <span className="hidden md:inline">Speaker Notes</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="viewer-annotations-toggle"
@@ -1447,6 +1786,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           </button>
         </div>
       </header>
+      )}
 
       {/* Main Workspace */}
       <div className="flex-1 flex overflow-hidden relative min-h-0">
@@ -1544,11 +1884,19 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           ) : fileFormat === 'image' ? (
             <div className="w-full h-full overflow-hidden flex items-center justify-center p-4">
               <div className="bg-white rounded-xl shadow-[0_4px_24px_rgba(15,23,42,0.08)] border border-slate-200 overflow-hidden p-4 max-w-full max-h-full flex items-center justify-center">
-                <img
-                  src={imageUrl || rawFileUrl}
-                  alt={effectiveTitle}
-                  className="max-w-full max-h-[calc(100vh-7.5rem)] object-contain rounded-lg"
-                />
+                {imageUrl ? (
+                  <img
+                    src={imageUrl}
+                    alt={effectiveTitle}
+                    className={
+                      embedded
+                        ? 'max-w-full max-h-full object-contain rounded-lg'
+                        : 'max-w-full max-h-[calc(100vh-7.5rem)] object-contain rounded-lg'
+                    }
+                  />
+                ) : (
+                  <p className="text-xs text-slate-500 p-6">Image preview unavailable.</p>
+                )}
               </div>
             </div>
           ) : fileFormat === 'ppt' ? (
@@ -1614,11 +1962,55 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                   border-radius: 0 !important;
                 }
               `}</style>
-              <div
-                ref={pptxContainerRef}
-                className="pptx-fit-host shrink-0"
-                style={{ '--atlas-pptx-scale': String(pptxScaleRatio) } as React.CSSProperties}
-              />
+              {pptxRenderFallback ? (
+                <div className="max-w-4xl mx-auto w-full space-y-4">
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    Rendering structured slide reader view from extracted presentation content.
+                  </div>
+                  {(pptxParsedSlides.length > 0
+                    ? pptxParsedSlides
+                    : [{ num: 1, text: extractedContext || effectiveContent, notes: '' }]
+                  ).map((sl) => (
+                    <div
+                      key={sl.num}
+                      className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-3"
+                    >
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Slide {sl.num}
+                      </div>
+                      <pre className="whitespace-pre-wrap font-sans text-sm text-slate-800 leading-relaxed break-words">
+                        {sl.text || '(Visual slide)'}
+                      </pre>
+                      {sl.notes && (
+                        <div className="pt-3 border-t border-slate-100 text-xs text-amber-900 bg-amber-50/70 rounded-lg p-3">
+                          <span className="font-semibold">Speaker Notes: </span>
+                          {sl.notes}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div
+                    ref={pptxContainerRef}
+                    className="pptx-fit-host shrink-0"
+                    style={{ '--atlas-pptx-scale': String(pptxScaleRatio) } as React.CSSProperties}
+                  />
+                  {showSpeakerNotes && pptxParsedSlides.some((s) => s.notes) && (
+                    <div className="max-w-3xl mx-auto w-full mt-4 bg-amber-50/90 border border-amber-200 rounded-xl p-4 space-y-2 shrink-0">
+                      <div className="text-xs font-semibold text-amber-950 flex items-center gap-1.5">
+                        <StickyNote className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Slide {currentPage} Speaker Notes</span>
+                      </div>
+                      <p className="text-xs text-amber-900 whitespace-pre-wrap leading-relaxed">
+                        {pptxParsedSlides.find((s) => s.num === currentPage)?.notes ||
+                          'No speaker notes on this slide.'}
+                      </p>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           ) : fileFormat === 'word' ? (
             <div
@@ -1634,6 +2026,11 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                   min-height: 0;
                   margin: 0;
                   padding: 0;
+                }
+                .docx-fit-host img,
+                .docx-fit-host svg {
+                  max-width: 100%;
+                  height: auto;
                 }
                 .docx-fit-host .docx-wrapper {
                   background: transparent !important;
@@ -1750,6 +2147,49 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                   </div>
                 </div>
 
+                {/* Workbook Embedded Charts, Callouts & Notes Summary */}
+                {excelVisuals &&
+                  (excelVisuals.charts.length > 0 ||
+                    excelVisuals.drawingTexts.length > 0 ||
+                    excelVisuals.comments.length > 0) && (
+                    <div className="shrink-0 px-4 py-2.5 bg-indigo-50/50 border-b border-indigo-100 flex flex-wrap items-start gap-3 text-[11px] text-slate-700 max-h-36 overflow-y-auto">
+                      {excelVisuals.charts.map((ch, idx) => (
+                        <div
+                          key={`${ch.chartFile}-${idx}`}
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200/80 space-y-0.5 max-w-sm"
+                        >
+                          <div className="font-semibold text-indigo-950 flex items-center gap-1">
+                            <BarChart3 className="w-3.5 h-3.5 text-[#5B5BF5] shrink-0" />
+                            <span>{ch.title}</span>
+                          </div>
+                          {ch.series.slice(0, 3).map((s, sIdx) => (
+                            <div key={sIdx} className="text-[10px] text-slate-600 truncate">
+                              <span className="font-medium">{s.name}:</span>{' '}
+                              {s.categories.length > 0
+                                ? s.categories
+                                    .slice(0, 4)
+                                    .map((c, ci) => `${c} (${s.values[ci] ?? ''})`)
+                                    .join(', ')
+                                : s.values.slice(0, 5).join(', ')}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                      {excelVisuals.drawingTexts.length > 0 && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-[10px] text-slate-700 max-w-sm">
+                          <span className="font-semibold text-slate-900">Workbook Callouts: </span>
+                          {excelVisuals.drawingTexts.slice(0, 4).join(' · ')}
+                        </div>
+                      )}
+                      {excelVisuals.comments.length > 0 && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-200 text-[10px] text-amber-900 max-w-sm">
+                          <span className="font-semibold">Cell Comments: </span>
+                          {excelVisuals.comments.slice(0, 3).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                 {/* Excel Grid: real unscaled cell sizes with independent horizontal & vertical scrollbars */}
                 <div data-excel-scroll="true" className="min-h-0 min-w-0 overflow-auto relative">
                   <table className="w-max min-w-full text-left text-xs border-collapse tabular-nums">
@@ -1825,7 +2265,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
         </div>
 
         {/* AI Assistant & Q&A Panel (Full-screen overlay on mobile, side rail on ≥640px) */}
-        {chatOpen && (
+        {!embedded && chatOpen && (
           <div className="fixed inset-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:p-0 sm:static sm:w-[360px] md:w-[390px] xl:w-[420px] h-full min-h-0 shrink-0 bg-white shadow-xl flex flex-col z-30 min-w-0">
             <DocumentChatPanel
               document={doc}
@@ -1843,7 +2283,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
         )}
 
         {/* In-Document Annotations & @Mentions Panel (Full-screen overlay on mobile, side rail on ≥640px) */}
-        {annotationsOpen && (
+        {!embedded && annotationsOpen && (
           <div className="fixed inset-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:p-0 sm:static sm:w-[360px] md:w-[380px] xl:w-[400px] h-full min-h-0 shrink-0 bg-white shadow-xl flex flex-col z-30 min-w-0">
             <DocumentAnnotationsPanel
               document={doc}
@@ -1861,5 +2301,6 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     </div>
   );
 
+  if (embedded) return viewerNode;
   return typeof document !== 'undefined' ? createPortal(viewerNode, document.body) : viewerNode;
 };

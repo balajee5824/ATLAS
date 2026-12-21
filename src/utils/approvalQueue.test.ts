@@ -62,3 +62,21 @@ test('upsertDocumentById inserts missing documents so counters stay accurate', (
   assert.equal(updated.length, 2);
   assert.equal(getApprovalQueueCounts(updated).inReview, 1);
 });
+
+test('upsertDocumentById and getApprovalQueueCounts safely ignore undefined or malformed entries', () => {
+  const dirtyList = [
+    undefined as unknown as { id: number; status: string },
+    { id: 1, status: 'in_review' },
+    null as unknown as { id: number; status: string },
+  ];
+  const afterBadUpdate = upsertDocumentById(
+    dirtyList,
+    undefined as unknown as { id: number; status: string },
+  );
+  assert.equal(afterBadUpdate.length, 1);
+  assert.equal(afterBadUpdate[0].id, 1);
+
+  const afterGoodUpdate = upsertDocumentById(dirtyList, { id: 2, status: 'approved' });
+  assert.equal(afterGoodUpdate.length, 2);
+  assert.equal(getApprovalQueueCounts(dirtyList).inReview, 1);
+});

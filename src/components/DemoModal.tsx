@@ -11,7 +11,7 @@ export const DemoModal: React.FC<DemoModalProps> = ({ isOpen, onClose }) => {
     {
       name: 'AWS Migration Playbook',
       country: 'Singapore (HQ)',
-      owner: 'Mei Lin Tan · Cloud Ops',
+      owner: 'Geraldine Viji Cruz Xavio · Strategy',
       docRef: 'ATLAS-CAT-B · v3.2',
       verifiedUntil: '2027-03-15',
       status: 'VERIFIED',
@@ -22,7 +22,7 @@ export const DemoModal: React.FC<DemoModalProps> = ({ isOpen, onClose }) => {
     {
       name: 'APAC FinOps Blueprint',
       country: 'Malaysia (KL Hub)',
-      owner: 'Aisha Rahman · FinOps',
+      owner: 'Sivakumar Kalyanaraman · Finance',
       docRef: 'ATLAS-CAT-C · v2.1',
       verifiedUntil: '2027-02-20',
       status: 'VERIFIED',
@@ -33,7 +33,7 @@ export const DemoModal: React.FC<DemoModalProps> = ({ isOpen, onClose }) => {
     {
       name: 'Managed Security Runbook',
       country: 'India (CoE)',
-      owner: 'Arjun Mehta · Security',
+      owner: 'Sri Rajalingam · Technology',
       docRef: 'ATLAS-CAT-D · v4.0',
       verifiedUntil: '2027-04-01',
       status: 'VERIFIED',

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MAX_UPLOAD_FILE_SIZE_BYTES,
+  createUploadIdempotencyKey,
   deriveTitleFromFileName,
   inferDocTypeFromExtension,
+  isTransientUploadFailure,
   runWithConcurrency,
   summarizeBatchUpload,
   validateUploadFile,
@@ -11,9 +13,15 @@ import {
 
 test('validateUploadFile validates supported formats, 25MB limit, and non-empty files', () => {
   assert.equal(validateUploadFile({ name: 'deck.pptx', size: 120_000 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'legacy-deck.ppt', size: 120_000 }).valid, true);
   assert.equal(validateUploadFile({ name: 'report.docx', size: 90_000 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'legacy-report.doc', size: 90_000 }).valid, true);
   assert.equal(validateUploadFile({ name: 'sheet.xlsx', size: 45_000 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'data.csv', size: 45_000 }).valid, true);
   assert.equal(validateUploadFile({ name: 'brief.pdf', size: 200_000 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'config.json', size: 1024 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'diagram.png', size: 50_000 }).valid, true);
+  assert.equal(validateUploadFile({ name: 'photo.webp', size: 50_000 }).valid, true);
 
   const badExt = validateUploadFile({ name: 'archive.zip', size: 1000 });
   assert.equal(badExt.valid, false);
@@ -25,6 +33,19 @@ test('validateUploadFile validates supported formats, 25MB limit, and non-empty 
 
   const empty = validateUploadFile({ name: 'blank.docx', size: 0 });
   assert.equal(empty.valid, false);
+});
+
+test('createUploadIdempotencyKey and isTransientUploadFailure behave reliably', () => {
+  const k1 = createUploadIdempotencyKey();
+  const k2 = createUploadIdempotencyKey();
+  assert.match(k1, /^up-[a-zA-Z0-9_-]{8,}$/);
+  assert.notEqual(k1, k2);
+
+  assert.equal(isTransientUploadFailure(0, 'Network error'), true);
+  assert.equal(isTransientUploadFailure(408, 'Timeout'), true);
+  assert.equal(isTransientUploadFailure(503, 'Service unavailable'), true);
+  assert.equal(isTransientUploadFailure(400, 'Unsupported file'), false);
+  assert.equal(isTransientUploadFailure(403, 'Permission denied'), false);
 });
 
 test('deriveTitleFromFileName and inferDocTypeFromExtension normalize filenames cleanly', () => {

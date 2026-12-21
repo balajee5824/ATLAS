@@ -157,7 +157,7 @@ export const approvalActions = pgTable('approval_actions', {
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
   recipientUid: text('recipient_uid').notNull().default('all'),
-  recipientEmail: text('recipient_email').notNull().default('all-subscribers@1cloudhub.com'),
+  recipientEmail: text('recipient_email').notNull().default('sridhar@1cloudhub.com'),
   eventType: text('event_type').notNull(),
   title: text('title').notNull(),
   message: text('message').notNull(),

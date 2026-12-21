@@ -64,6 +64,7 @@ export async function saveDemoDocument(
     slides?: StoredSlide[];
   },
 ): Promise<void> {
+  if (!doc || typeof doc.id !== 'number') return;
   let fileBuffer: ArrayBuffer | undefined;
   if (file instanceof File) {
     fileBuffer = await file.arrayBuffer();
@@ -99,7 +100,7 @@ export async function saveDemoDocument(
   // 2. Save metadata in localStorage for synchronous restoration
   try {
     const existing = getStoredDemoDocsMeta();
-    const updated = [doc, ...existing.filter((d) => d.id !== doc.id)];
+    const updated = [doc, ...existing.filter((d) => d && typeof d.id === 'number' && d.id !== doc.id)];
     localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
   } catch (e) {
     console.warn('localStorage save failed:', e);
@@ -111,7 +112,10 @@ export function getStoredDemoDocsMeta(): HubDocument[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((d): d is HubDocument => Boolean(d && typeof d.id === 'number'))
+      : [];
   } catch {
     return [];
   }
@@ -127,7 +131,10 @@ export async function loadDemoDocuments(): Promise<HubDocument[]> {
       getAllReq.onsuccess = () => {
         const items = getAllReq.result as StoredDemoItem[];
         if (items && items.length > 0) {
-          const docs = items.map((i) => i.document).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          const docs = items
+            .map((i) => i?.document)
+            .filter((d): d is HubDocument => Boolean(d && typeof d.id === 'number'))
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
           resolve(docs);
           return;
         }

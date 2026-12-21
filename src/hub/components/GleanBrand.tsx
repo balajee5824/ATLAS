@@ -240,7 +240,7 @@ export const VerificationBadge: React.FC<{
   if (status !== 'verified' && status !== 'deprecated') return null;
 
   const isVerified = status === 'verified';
-  const initials = (verifiedByName || 'Mei Lin Tan')
+  const initials = (verifiedByName || 'Governance Reviewer')
     .trim()
     .split(/\s+/)
     .map((p) => p[0])
@@ -282,12 +282,12 @@ export const VerificationBadge: React.FC<{
       <span className="pointer-events-none opacity-0 group-hover/vbadge:opacity-100 transition-opacity duration-150 absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-30 w-56 atlas-glass-overlay rounded-xl border border-slate-200/80 p-2.5 text-left">
         <span className="flex items-center gap-2">
           <span className="w-7 h-7 rounded-full bg-[#EEF0FF] text-[#5B5BF5] text-[10px] font-semibold flex items-center justify-center shrink-0 atlas-avatar-3d">
-            {initials || 'MT'}
+            {initials || 'GR'}
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-[11px] font-semibold text-slate-900 truncate">
               {isVerified ? 'Verified by' : 'Deprecated by'}{' '}
-              {verifiedByName || 'Mei Lin Tan'}
+              {verifiedByName || 'Governance Reviewer'}
             </span>
             <span className="block text-[10px] text-slate-500 truncate">
               {isVerified && verifiedUntil

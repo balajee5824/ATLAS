@@ -99,7 +99,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) =
                 <input
                   type="text"
                   required
-                  placeholder="Priya Nair"
+                  placeholder="Iyda Mol"
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/15 focus:outline-none focus:border-black transition-colors"
@@ -111,7 +111,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) =
                 <input
                   type="email"
                   required
-                  placeholder="priya@1cloudhub.com"
+                  placeholder="iyda@1cloudhub.com"
                   value={formData.email}
                   onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/15 focus:outline-none focus:border-black transition-colors"

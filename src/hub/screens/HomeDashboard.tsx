@@ -44,7 +44,11 @@ import {
 import { VerificationBadge } from '../components/GleanBrand';
 import { StalenessBadge } from '../components/StalenessBadge';
 import { DealKitsPanel } from '../components/DealKitsPanel';
-import { compareByReviewUrgency, getReviewStalenessStatus } from '../../utils/knowledgeEngine';
+import {
+  compareByReviewUrgency,
+  getLiveVerificationTasksCount,
+  getReviewStalenessStatus,
+} from '../../utils/knowledgeEngine';
 import { hasPermission } from '../../utils/rbac';
 import { useRevealOnScroll } from '../lib/useScrollDepth';
 
@@ -195,12 +199,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   }, [documents, feedTab, appFilter]);
 
   const unverifiedTasksCount = useMemo(
-    () =>
-      documents.filter(
-        (d) =>
-          (d.verificationStatus || (d.status === 'published' ? 'verified' : 'unverified')) ===
-          'unverified',
-      ).length,
+    () => getLiveVerificationTasksCount(documents),
     [documents],
   );
 
@@ -505,7 +504,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => onNavigate('verification')}
+                  onClick={() => onNavigate('approvals')}
                   className="text-[#4C4CDE] font-semibold hover:underline whitespace-nowrap cursor-pointer"
                 >
                   Open Queue
@@ -890,7 +889,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     onClick={() => onNavigate('verification')}
                     className="text-xs font-medium text-[#4C4CDE] hover:underline cursor-pointer"
                   >
-                    Open queue
+                    Open freshness
                   </button>
                 )}
               </div>
@@ -906,7 +905,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     </p>
                     <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
                       <AlertTriangle className="w-3 h-3 text-amber-500" />
-                      <span>Needs verify</span>
+                      <span>Freshness &amp; Verify</span>
                     </p>
                   </button>
                 )}
@@ -921,14 +920,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     </p>
                     <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
                       <CheckCircle2 className="w-3 h-3 text-[#5B5BF5]" />
-                      <span>Approvals</span>
+                      <span>Publish Approvals</span>
                     </p>
                   </button>
                 )}
                 <button
                   type="button"
                   data-testid="dashboard-overdue-reviews-card"
-                  onClick={() => (onViewOverdueReviews ? onViewOverdueReviews() : onNavigate('library'))}
+                  onClick={() =>
+                    onViewOverdueReviews
+                      ? onViewOverdueReviews()
+                      : onNavigate(canApproveGov ? 'verification' : 'library')
+                  }
                   className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
                     stalenessSummary.overdue.length > 0
                       ? 'bg-red-50/70 border-red-200 hover:border-red-300'
@@ -952,7 +955,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   onClick={() =>
                     onViewOverdueReviews
                       ? onViewOverdueReviews()
-                      : onNavigate(canApproveGov ? 'calendar' : 'library')
+                      : onNavigate(canApproveGov ? 'verification' : 'library')
                   }
                   className={`p-3 rounded-xl border text-left cursor-pointer transition-colors ${
                     stalenessSummary.dueSoon.length > 0

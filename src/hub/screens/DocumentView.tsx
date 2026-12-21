@@ -118,70 +118,6 @@ interface DocumentViewProps {
   onBack: () => void;
 }
 
-function renderFormattedDocContent(
-  content: string,
-  highlightedLineIndex?: number | null,
-): React.ReactNode {
-  return content.split('\n').map((line, idx) => {
-    const trimmed = line.trim();
-    const isHighlighted = highlightedLineIndex === idx;
-    const highlightWrapper = (inner: React.ReactNode) =>
-      isHighlighted ? (
-        <div
-          key={idx}
-          id="atlas-citation-match"
-          className="rounded-r-xl border-l-4 border-[#2F55FA] bg-[#EEF2FF] px-3.5 py-2.5 my-2 ring-1 ring-[#2F55FA]/20 scroll-mt-24 transition-all"
-        >
-          <div className="inline-flex items-center gap-1 rounded bg-[#2F55FA] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white mb-1.5">
-            Cited source passage
-          </div>
-          {inner}
-        </div>
-      ) : (
-        inner
-      );
-
-    if (!trimmed) return <div key={idx} className="h-2" />;
-    if (trimmed.startsWith('### ')) {
-      return highlightWrapper(
-        <h4 key={idx} className="text-sm font-semibold text-slate-900 pt-2">
-          {trimmed.slice(4)}
-        </h4>,
-      );
-    }
-    if (trimmed.startsWith('## ')) {
-      return highlightWrapper(
-        <h3 key={idx} className="text-base font-semibold text-slate-900 pt-3">
-          {trimmed.slice(3)}
-        </h3>,
-      );
-    }
-    if (trimmed.startsWith('# ')) {
-      return highlightWrapper(
-        <h2 key={idx} className="text-lg font-bold text-slate-900 pt-1">
-          {trimmed.slice(2)}
-        </h2>,
-      );
-    }
-    if (trimmed.startsWith('OBJECTIVE:') || trimmed.startsWith('KEY RESULT')) {
-      const colonIdx = trimmed.indexOf(':');
-      return highlightWrapper(
-        <p key={idx} className="text-sm leading-relaxed text-slate-800">
-          <strong className="font-semibold text-[#4C4CDE]">
-            {trimmed.slice(0, colonIdx + 1)}
-          </strong>
-          {trimmed.slice(colonIdx + 1)}
-        </p>,
-      );
-    }
-    return highlightWrapper(
-      <p key={idx} className="text-sm text-slate-700 leading-relaxed">
-        {trimmed}
-      </p>,
-    );
-  });
-}
-
 export const DocumentView: React.FC<DocumentViewProps> = ({
   documentId,
   mode,
@@ -227,11 +163,12 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
   );
   const [viewingVersion, setViewingVersion] = useState<HubDocumentVersion | null>(null);
   const [restoreConfirmVer, setRestoreConfirmVer] = useState<HubDocumentVersion | null>(null);
-  const [realViewerOpen, setRealViewerOpen] = useState(!citationContext);
+  const [realViewerOpen, setRealViewerOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareLeftId, setCompareLeftId] = useState<number | undefined>(undefined);
   const [compareRightId, setCompareRightId] = useState<number | undefined>(undefined);
   const [activeCitation, setActiveCitation] = useState<CitationTargetContext | null>(citationContext);
+  const [showFullCitationExcerpt, setShowFullCitationExcerpt] = useState(false);
 
   // Threaded Comments & @Mentions state
   const [comments, setComments] = useState<HubDocumentComment[]>([]);
@@ -266,8 +203,8 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
   const prevDocIdRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setRealViewerOpen(true);
-  }, [mode, documentId]);
+    setRealViewerOpen(false);
+  }, [documentId]);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -438,21 +375,14 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
   useEffect(() => {
     if (citationContext) {
       setActiveCitation(citationContext);
+      setShowFullCitationExcerpt(false);
       setRealViewerOpen(false);
       setActiveSubTab('content');
     } else {
       setActiveCitation(null);
+      setShowFullCitationExcerpt(false);
     }
   }, [citationContext]);
-
-  useEffect(() => {
-    if (!activeCitation || loading || !doc || realViewerOpen) return;
-    const timer = window.setTimeout(() => {
-      const el = window.document.getElementById('atlas-citation-match');
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 120);
-    return () => window.clearTimeout(timer);
-  }, [activeCitation, loading, doc, realViewerOpen, viewingVersion]);
 
   const sortedVersions = useMemo(
     () => [...versions].sort((a, b) => b.versionNumber - a.versionNumber),
@@ -832,8 +762,18 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
     setVersionUploadProgress(0);
     setVersionUploadError(null);
     try {
+      let safeFile = versionFile;
+      try {
+        const buf = await versionFile.arrayBuffer();
+        safeFile = new File([buf], versionFile.name, {
+          type: versionFile.type || 'application/octet-stream',
+          lastModified: versionFile.lastModified || Date.now(),
+        });
+      } catch {
+        // fall back to original handle if browser blocks upfront read
+      }
       const fd = new FormData();
-      fd.append('file', versionFile);
+      fd.append('file', safeFile);
       if (versionUploadNote.trim()) {
         fd.append('changeNote', versionUploadNote.trim());
       }
@@ -1583,7 +1523,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
                         onClick={() => {
                           setViewingVersion(isLatest ? null : ver);
                           setActiveSubTab('content');
-                          setRealViewerOpen(true);
+                          setRealViewerOpen(false);
                           onSwitchMode('doc-preview');
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-[#5B5BF5] hover:text-[#4C4CDE] text-xs font-medium text-slate-700 cursor-pointer"
@@ -2188,58 +2128,65 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
               </p>
             </div>
 
-            {activeCitation && (
-              <div
-                className="rounded-[14px] border border-[#2F55FA]/30 bg-[#EEF2FF] px-4 py-3.5 flex flex-wrap items-start justify-between gap-3 text-xs text-[#1E3A8A]"
-                data-testid="citation-jump-banner"
-              >
-                <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#2F55FA] text-white">
-                    <Quote className="h-3.5 w-3.5" />
-                  </div>
-                  <div className="min-w-0 space-y-1">
-                    <div className="font-semibold text-[#1E3A8A]">
-                      Jumped from AI Citation
-                      {activeCitation.citationIndex ? ` [${activeCitation.citationIndex}]` : ''}
-                      {activeCitation.query ? ` · “${activeCitation.query}”` : ''}
+            {activeCitation && (() => {
+              const activeText = viewingVersion ? viewingVersion.content : doc.content;
+              const matchedPassage = findBestCitationPassage(activeText, activeCitation);
+              const excerptText = activeCitation.excerpt || matchedPassage?.paragraphText || '';
+              return (
+                <div
+                  className="rounded-[14px] border border-[#2F55FA]/30 bg-[#EEF2FF] px-4 py-3.5 space-y-2 text-xs text-[#1E3A8A]"
+                  data-testid="citation-jump-banner"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#2F55FA] text-white">
+                        <Quote className="h-3.5 w-3.5" />
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-semibold text-[#1E3A8A]">
+                          Jumped from AI Citation
+                          {activeCitation.citationIndex ? ` [${activeCitation.citationIndex}]` : ''}
+                          {activeCitation.query ? ` · “${activeCitation.query}”` : ''}
+                        </div>
+                        {excerptText && (
+                          <p className={`text-[11px] text-[#3730A3] italic ${showFullCitationExcerpt ? 'whitespace-pre-line' : 'line-clamp-2'}`}>
+                            “{excerptText}”
+                          </p>
+                        )}
+                      </div>
                     </div>
-                    {activeCitation.excerpt && (
-                      <p className="text-[11px] text-[#3730A3] line-clamp-2 italic">
-                        “{activeCitation.excerpt}”
-                      </p>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {excerptText.length > 140 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowFullCitationExcerpt((v) => !v)}
+                          className="rounded-lg bg-[#2F55FA] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1E40AF] cursor-pointer"
+                        >
+                          {showFullCitationExcerpt ? 'Collapse Excerpt' : 'Read Full Excerpt'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveCitation(null);
+                          setShowFullCitationExcerpt(false);
+                          onClearCitation?.();
+                        }}
+                        className="rounded-lg border border-[#2F55FA]/30 bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#1E3A8A] hover:bg-indigo-50 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const el = window.document.getElementById('atlas-citation-match');
-                      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }}
-                    className="rounded-lg bg-[#2F55FA] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1E40AF] cursor-pointer"
-                  >
-                    Jump to Passage
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveCitation(null);
-                      onClearCitation?.();
-                    }}
-                    className="rounded-lg border border-[#2F55FA]/30 bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#1E3A8A] hover:bg-indigo-50 cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
-            <article className="bg-white rounded-[14px] border border-slate-200 shadow-[0_6px_24px_rgba(15,23,42,0.05)] p-6 md:p-8">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-100 text-xs text-slate-500">
+            <article className="bg-white rounded-[14px] border border-slate-200 shadow-[0_6px_24px_rgba(15,23,42,0.05)] overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-slate-100 text-xs text-slate-500">
                 <span className="inline-flex flex-wrap items-center gap-2 font-medium text-slate-700 min-w-0">
                   <DocumentFileIcon doc={doc} className="w-5 h-5 shrink-0" showSourceBadge />
-                  <span className="break-words">{doc.fileName || doc.title}</span>
+                  <span className="break-words">{viewingVersion?.fileName || doc.fileName || doc.title}</span>
                   <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] shrink-0">
                     {fileMeta.extLabel}
                   </span>
@@ -2248,18 +2195,58 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
                   </span>
                 </span>
                 <span className="tabular-nums shrink-0">
-                  {formatBytes(doc.fileSize)} · {doc.viewCount} views · {doc.downloadCount} downloads
+                  {formatBytes(viewingVersion?.fileSize || doc.fileSize)} · {doc.viewCount} views · {doc.downloadCount} downloads
                 </span>
               </div>
-              <div className="space-y-2">
-                {(() => {
-                  const activeText = viewingVersion ? viewingVersion.content : doc.content;
-                  const match = activeCitation
-                    ? findBestCitationPassage(activeText, activeCitation)
-                    : null;
-                  return renderFormattedDocContent(activeText, match?.paragraphIndex ?? null);
-                })()}
-              </div>
+
+              {!realViewerOpen ? (
+                <RealDocViewer
+                  embedded
+                  document={doc}
+                  versionOverride={
+                    viewingVersion
+                      ? {
+                          versionId: viewingVersion.id,
+                          versionNumber: viewingVersion.versionNumber,
+                          fileName: viewingVersion.fileName,
+                          mimeType: viewingVersion.mimeType,
+                          fileSize: viewingVersion.fileSize,
+                          content: viewingVersion.content,
+                          title: viewingVersion.title,
+                        }
+                      : null
+                  }
+                  previewMode={previewMode}
+                  sessionVersion={sessionVersion}
+                  onRequireSignIn={onRequireSignIn}
+                  onExpandFullscreen={() => setRealViewerOpen(true)}
+                  onDownload={async () => {
+                    if (viewingVersion && !previewMode) {
+                      await hubApi.downloadDocumentVersion(
+                        doc.id,
+                        viewingVersion.id,
+                        viewingVersion.fileName || doc.fileName || `${doc.title}-v${viewingVersion.versionNumber}.txt`,
+                      );
+                    } else {
+                      await Promise.resolve(onDownloadDocument(doc));
+                    }
+                    window.setTimeout(() => void refreshActivity(doc.id), 450);
+                  }}
+                />
+              ) : (
+                <div className="py-16 px-6 text-center space-y-3 bg-slate-50">
+                  <p className="text-xs font-medium text-slate-600">
+                    Viewing document in Full-Screen Real-Time Viewer.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setRealViewerOpen(false)}
+                    className="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer"
+                  >
+                    Return to Inline Document View
+                  </button>
+                </div>
+              )}
             </article>
           </div>
 

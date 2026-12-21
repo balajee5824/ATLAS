@@ -21,6 +21,7 @@ import {
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  Network,
   Paperclip,
   Pencil,
   Play,
@@ -355,13 +356,15 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     const streamingAssistantId = Date.now() + 1;
     let accumulatedContent = '';
     let currentSteps: HubChatStep[] = [];
+    let currentGraphEntities: string[] = [];
+    let currentConflictSummary = '';
     let currentSessionId = activeSessionId;
 
     try {
       setStreamStatusText(
         isPlatform
           ? 'Writing 1CH ATLAS platform overview...'
-          : 'Searching verified enterprise knowledge...',
+          : 'Searching enterprise repositories & Knowledge Graph...',
       );
       await hubApi.askAssistantStream(
         {
@@ -386,6 +389,12 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
             if (meta.steps && meta.steps.length > 0) {
               currentSteps = meta.steps;
             }
+            if (meta.graphEntities && meta.graphEntities.length > 0) {
+              currentGraphEntities = meta.graphEntities;
+            }
+            if (meta.conflictSummary) {
+              currentConflictSummary = meta.conflictSummary;
+            }
           },
           onDelta: (delta) => {
             accumulatedContent += delta;
@@ -402,6 +411,8 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
                     citations: [],
                     confidence: 'verified',
                     steps: currentSteps,
+                    graphEntities: currentGraphEntities.length > 0 ? currentGraphEntities : undefined,
+                    conflictSummary: currentConflictSummary || undefined,
                     knowledgeScope,
                     latencyMs: 0,
                     createdAt: new Date().toISOString(),
@@ -413,6 +424,11 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
                 ...clone[existingIdx],
                 content: accumulatedContent,
                 steps: currentSteps.length > 0 ? currentSteps : clone[existingIdx].steps,
+                graphEntities:
+                  currentGraphEntities.length > 0
+                    ? currentGraphEntities
+                    : clone[existingIdx].graphEntities,
+                conflictSummary: currentConflictSummary || clone[existingIdx].conflictSummary,
               };
               return clone;
             });
@@ -669,7 +685,15 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     return [...docMatches, ...userMatches];
   }, [documents, users, mentionQuery]);
 
-  const renderConfidenceBadge = (confidence: string) => {
+  const renderConfidenceBadge = (confidence: string, needsClarification?: boolean) => {
+    if (needsClarification) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] text-[#2F55FA] font-medium">
+          <MessageSquare className="w-3.5 h-3.5" />
+          <span>Clarifying scope to narrow search</span>
+        </span>
+      );
+    }
     if (confidence === 'verified') {
       return (
         <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium">
@@ -1423,11 +1447,38 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
                               }}
                             />
                           )}
+                          {msg.conflictSummary && !isNoAnswer && (
+                            <div
+                              data-testid="assistant-conflict-banner"
+                              className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 flex items-start gap-2 text-xs text-amber-900"
+                            >
+                              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                              <div>
+                                <span className="font-semibold">Source & version differences detected: </span>
+                                <span className="text-amber-800">{msg.conflictSummary}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {msg.graphEntities && msg.graphEntities.length > 0 && !isNoAnswer && (
+                            <div
+                              data-testid="assistant-graph-entities"
+                              className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-0.5"
+                            >
+                              <Network className="w-3.5 h-3.5 text-[#2F55FA] shrink-0" />
+                              <span>
+                                Knowledge Graph connections explored:{' '}
+                                <span className="font-medium text-slate-700">
+                                  {msg.graphEntities.join(' · ')}
+                                </span>
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         {/* Actions & Confidence */}
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                          {renderConfidenceBadge(msg.confidence)}
+                          {renderConfidenceBadge(msg.confidence, msg.needsClarification)}
                           <div className="flex items-center gap-1.5 text-slate-400">
                             {msg.latencyMs > 0 && (
                               <span className="font-mono text-[10px] tabular-nums mr-1">

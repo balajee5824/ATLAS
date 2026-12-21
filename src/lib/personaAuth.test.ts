@@ -15,9 +15,9 @@ import {
 
 describe('personaAuth token signing, rotation, and persistent secret verification', () => {
   const persona = {
-    uid: 'seed-workspace-admin',
-    email: 'alex.morgan@1cloudhub.com',
-    fullName: 'Alex Morgan',
+    uid: 'org-balajee-chandrasekar',
+    email: 'balajee.chandrasekar@1cloudhub.com',
+    fullName: 'Balajee Chandrasekar',
     role: 'admin',
   };
 

@@ -38,6 +38,7 @@ import { loadDemoDocuments } from './lib/demoStorage';
 import { clearPptxThumbnailCache } from './components/PptxSlideThumbnail';
 import { formatDateTime } from './sourceMeta';
 import { getApprovalQueueCounts, upsertDocumentById } from '../utils/approvalQueue';
+import { getLiveVerificationTasksCount } from '../utils/knowledgeEngine';
 import { canAccessScreen, getRoleLabel, hasPermission, isPendingRole } from '../utils/rbac';
 import type {
   HubAnalytics,
@@ -107,9 +108,6 @@ const AdminHub = lazy(() =>
 const DirectoryHub = lazy(() =>
   import('./screens/DirectoryHub').then((m) => ({ default: m.DirectoryHub })),
 );
-const VerificationHub = lazy(() =>
-  import('./screens/VerificationHub').then((m) => ({ default: m.VerificationHub })),
-);
 const CollectionsHub = lazy(() =>
   import('./screens/CollectionsHub').then((m) => ({ default: m.CollectionsHub })),
 );
@@ -152,10 +150,10 @@ const PRIMARY_RAIL_ITEMS: Array<{
     matchScreens: ['deck-compiler'],
   },
   {
-    id: 'verification',
-    label: 'Verification',
+    id: 'approvals',
+    label: 'Reviews',
     icon3D: IconShield3D,
-    matchScreens: ['verification'],
+    matchScreens: ['governance', 'approvals', 'verification', 'calendar', 'localization', 'versions'],
   },
   { id: 'analytics', label: 'Insights', icon3D: IconInsights3D, matchScreens: ['analytics'] },
   {
@@ -177,7 +175,7 @@ const DRAWER_MODULE_ITEMS: Array<{
   { id: 'deck-compiler', label: 'Assemble Deck', sublabel: 'Standalone PowerPoint compiler', icon: Presentation },
   { id: 'library', label: 'Knowledge Library (A–F)', sublabel: '1CloudHub taxonomy & decks', icon: BookOpen },
   { id: 'connectors', label: 'Connectors & Apps', sublabel: 'SharePoint, Slack, Drive, Jira', icon: LayoutGrid },
-  { id: 'governance', label: 'Content Governance', sublabel: 'Approvals & quarterly cycles', icon: ShieldCheck },
+  { id: 'approvals', label: 'Reviews & Governance', sublabel: 'Publish approvals, freshness & cycles', icon: ShieldCheck },
   { id: 'upload', label: 'Upload Knowledge Asset', sublabel: 'Classify & assign owners', icon: FileUp },
   { id: 'admin-users', label: 'User Management & Onboarding', sublabel: 'Invites, pending approvals & roles', icon: UserCheck },
   { id: 'admin', label: 'Administration & Settings', sublabel: 'Taxonomy, rollout & audit log', icon: Settings },
@@ -185,11 +183,8 @@ const DRAWER_MODULE_ITEMS: Array<{
 
 const KNOWLEDGE_SUBTABS: Array<{ id: HubScreen; label: string }> = [
   { id: 'library', label: 'Library (A–F)' },
-  { id: 'governance', label: 'Governance' },
-  { id: 'approvals', label: 'Approval Queue' },
-  { id: 'calendar', label: 'Review Calendar' },
+  { id: 'approvals', label: 'Reviews & Governance' },
   { id: 'localization', label: 'Localization' },
-  { id: 'versions', label: 'Versions' },
   { id: 'upload', label: 'Upload Asset' },
 ];
 
@@ -212,9 +207,9 @@ const SCREEN_PAGE_TITLES: Record<HubScreen, string> = {
   'connector-config': 'Connector Configuration',
   'connector-logs': 'Connector Sync Logs',
   'connector-migration': 'Legacy Migration',
-  governance: 'Content Governance',
-  approvals: 'Approval Queue',
-  calendar: 'Review Calendar',
+  governance: 'Reviews & Governance',
+  approvals: 'Publish Approvals',
+  calendar: 'Freshness & Verification',
   localization: 'Localization',
   versions: 'Version History',
   analytics: 'Insights & Analytics',
@@ -223,7 +218,7 @@ const SCREEN_PAGE_TITLES: Record<HubScreen, string> = {
   'admin-taxonomy': 'Taxonomy Management',
   'admin-rollout': 'Rollout Tracker',
   directory: 'People Directory',
-  verification: 'Verification Queue',
+  verification: 'Freshness & Verification',
   collections: 'Collections',
   'deck-compiler': 'Assemble Deck',
 };
@@ -457,10 +452,15 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           if (!active) return;
           setHubUser({ ...snap.user });
           setCategories(snap.categories);
-          const demoDocs = await loadDemoDocuments();
+          const demoDocs = (await loadDemoDocuments()).filter(
+            (dd): dd is HubDocument => Boolean(dd && typeof dd.id === 'number'),
+          );
+          const snapDocs = Array.isArray(snap.documents)
+            ? snap.documents.filter((sd): sd is HubDocument => Boolean(sd && typeof sd.id === 'number'))
+            : [];
           const mergedDocs = [
             ...demoDocs,
-            ...snap.documents.filter((sd) => !demoDocs.some((dd) => dd.id === sd.id)),
+            ...snapDocs.filter((sd) => !demoDocs.some((dd) => dd.id === sd.id)),
           ];
           setDocuments(mergedDocs);
           setCollections(snap.collections ?? []);
@@ -513,7 +513,11 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           setCategories(
             adminRes?.categories?.length ? adminRes.categories : boot.categories,
           );
-          setDocuments(boot.documents);
+          setDocuments(
+            Array.isArray(boot.documents)
+              ? boot.documents.filter((d): d is HubDocument => Boolean(d && typeof d.id === 'number'))
+              : [],
+          );
           setCollections(
             colRes.collections.length ? colRes.collections : boot.collections ?? [],
           );
@@ -713,12 +717,16 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     setBulkBusy(true);
     try {
       const res = await hubApi.bulkDocumentAction(payload);
-      const updatedMap = new Map(res.updatedDocuments.map((d) => [d.id, d]));
+      const updatedMap = new Map(
+        (res.updatedDocuments || [])
+          .filter((d): d is HubDocument => Boolean(d && typeof d.id === 'number'))
+          .map((d) => [d.id, d]),
+      );
       const deletedSet = new Set(res.deletedIds || []);
 
       setDocuments((prev) =>
-        prev
-          .filter((d) => !deletedSet.has(d.id))
+        (Array.isArray(prev) ? prev : [])
+          .filter((d): d is HubDocument => Boolean(d && typeof d.id === 'number') && !deletedSet.has(d.id))
           .map((d) => updatedMap.get(d.id) ?? d),
       );
       if (res.collections) {
@@ -881,7 +889,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       handleOpenDocument(n.documentId, 'doc-preview', 'content');
       return;
     }
-    handleNavigate(canApprove ? 'calendar' : 'library');
+    handleNavigate(canApprove ? 'verification' : 'library');
   };
 
   const handleGlobalSearchSubmit = (e: React.FormEvent) => {
@@ -948,11 +956,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   const pendingApprovalsCount = approvalCounts.inReview;
   const readyToPublishCount = approvalCounts.approvedReadyToPublish;
   const rejectedDocsCount = approvalCounts.rejectedNeedsRevision;
-  const unverifiedTasksCount = documents.filter(
-    (d) =>
-      (d.verificationStatus || (d.status === 'published' ? 'verified' : 'unverified')) ===
-      'unverified',
-  ).length;
+  const unverifiedTasksCount = getLiveVerificationTasksCount(documents);
+  const totalReviewAttentionCount = pendingApprovalsCount + unverifiedTasksCount;
   const pendingUsersCount = users.filter(
     (u) =>
       String(u.status || '').toLowerCase() === 'pending' || isPendingRole(u.role),
@@ -967,9 +972,11 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   const visibleDrawerModuleItems = DRAWER_MODULE_ITEMS.filter(
     (mod) => !hubUser || canAccessScreen(hubUser.role, mod.id, hubUser.permissions),
   );
-  const visibleKnowledgeSubtabs = KNOWLEDGE_SUBTABS.filter(
-    (tab) => !hubUser || canAccessScreen(hubUser.role, tab.id, hubUser.permissions),
-  );
+  const visibleKnowledgeSubtabs = KNOWLEDGE_SUBTABS.filter((tab) => {
+    if (hubUser && !canAccessScreen(hubUser.role, tab.id, hubUser.permissions)) return false;
+    if (canApproveGov && tab.id === 'localization') return false;
+    return true;
+  });
 
   const inKnowledgeZone = [
     'library',
@@ -978,6 +985,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     'doc-details',
     'governance',
     'approvals',
+    'verification',
     'calendar',
     'localization',
     'versions',
@@ -988,7 +996,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     screen === 'search' ||
     screen === 'assistant' ||
     screen === 'directory' ||
-    screen === 'verification' ||
     screen === 'collections';
 
   return (
@@ -1097,13 +1104,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                     {item.label}
                   </span>
                 )}
-                {item.id === 'verification' && unverifiedTasksCount > 0 && (
+                {item.id === 'approvals' && totalReviewAttentionCount > 0 && (
                   <span
+                    title={`${pendingApprovalsCount} awaiting approval · ${unverifiedTasksCount} live freshness item(s)`}
                     className={`${
                       sidebarCollapsed ? 'absolute top-1.5 right-1.5' : 'ml-auto shrink-0'
                     } min-w-[18px] h-4 px-1 rounded-full bg-[#5B5BF5] text-white text-[9px] font-semibold flex items-center justify-center tabular-nums shadow-xs`}
                   >
-                    {unverifiedTasksCount}
+                    {totalReviewAttentionCount}
                   </span>
                 )}
                 {item.id === 'admin-users' && pendingUsersCount > 0 && (
@@ -1490,9 +1498,9 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                               ? 'Open Comments →'
                               : cat === 'versions'
                                 ? 'View Version History →'
-                                : n.documentId
-                                  ? 'Review Document →'
-                                  : 'Review Calendar →';
+                                  : n.documentId
+                                    ? 'Review Document →'
+                                    : 'Freshness & Verify →';
 
                         return (
                           <div
@@ -1574,14 +1582,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                           onClick={() => handleNavigate('approvals')}
                           className="font-medium text-slate-600 hover:text-[#4C4CDE] cursor-pointer"
                         >
-                          Approval Queue ({pendingApprovalsCount})
+                          Publish Approvals ({pendingApprovalsCount})
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleNavigate('calendar')}
+                          onClick={() => handleNavigate('verification')}
                           className="font-medium text-[#4C4CDE] hover:underline cursor-pointer"
                         >
-                          Review Calendar →
+                          Freshness &amp; Verify →
                         </button>
                       </div>
                     )}
@@ -1626,7 +1634,17 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         {inKnowledgeZone && visibleKnowledgeSubtabs.length > 1 && (
           <div className="bg-white border-b border-slate-200 px-4 md:px-6 py-2 flex items-center gap-1.5 overflow-x-auto">
             {visibleKnowledgeSubtabs.map((tab) => {
-              const active = screen === tab.id;
+              const active =
+                tab.id === 'approvals'
+                  ? [
+                      'governance',
+                      'approvals',
+                      'verification',
+                      'calendar',
+                      'localization',
+                      'versions',
+                    ].includes(screen)
+                  : screen === tab.id;
               return (
                 <button
                   key={tab.id}
@@ -1797,24 +1815,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 />
               )}
 
-              {screen === 'verification' && (
-                <VerificationHub
-                  user={hubUser}
-                  documents={documents}
-                  previewMode={previewMode && !sessionActive}
-                  onOpenDocument={handleOpenDocument}
-                  onDocumentUpdated={(updated) => {
-                    setDocuments((prev) => upsertDocumentById(prev, updated));
-                  }}
-                  onDocumentsBulkUpdated={(updatedList) => {
-                    setDocuments((prev) =>
-                      updatedList.reduce((acc, item) => upsertDocumentById(acc, item), prev),
-                    );
-                  }}
-                  onShowToast={showToast}
-                />
-              )}
-
               {screen === 'collections' && (
                 <CollectionsHub
                   user={hubUser}
@@ -1835,7 +1835,9 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   documents={documents}
                   categories={categories}
                   collections={collections}
+                  dealKits={dealKits}
                   userRole={hubUser.role}
+                  previewMode={previewMode && !sessionActive}
                   initialStalenessFilter={libraryStalenessSeed}
                   bulkBusy={bulkBusy}
                   onBulkAction={handleBulkDocumentAction}
@@ -1843,6 +1845,11 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onSummarizeDocument={(doc) => setSummarizeModalDoc(doc)}
                   onDownloadDocument={handleDownloadDocument}
                   onNavigateUpload={() => handleNavigate('upload')}
+                  onAskAi={(prompt) => {
+                    setChatSeedQuestion(prompt);
+                    setAssistantInitialView('chat');
+                    handleNavigate('assistant');
+                  }}
                 />
               )}
 
@@ -1852,17 +1859,21 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   previewMode={previewMode && !sessionActive}
                   onRequireSignIn={handleOpenPersonaLogin}
                   onUploaded={(doc) => {
+                    if (!doc || typeof doc.id !== 'number') return;
                     const isLocalPreview = previewMode && !sessionActive;
-                    setDocuments((prev) => [
-                      isLocalPreview
-                        ? { ...doc, tags: Array.from(new Set([...(doc.tags || []), 'demo-upload'])) }
-                        : doc,
-                      ...prev.filter((d) => d.id !== doc.id),
-                    ]);
+                    const nextDoc = isLocalPreview
+                      ? { ...doc, tags: Array.from(new Set([...(doc.tags || []), 'demo-upload'])) }
+                      : doc;
+                    setDocuments((prev) => upsertDocumentById(prev, nextDoc));
                   }}
                   onClearDemoDocs={() => {
                     setDocuments((prev) =>
-                      prev.filter((d) => !d.tags?.includes('demo-upload') && d.id < 1000000000),
+                      (Array.isArray(prev) ? prev : []).filter(
+                        (d): d is HubDocument =>
+                          Boolean(d && typeof d.id === 'number') &&
+                          !d.tags?.includes('demo-upload') &&
+                          d.id < 1000000000,
+                      ),
                     );
                     showToast('Cleared all uploaded demo files.', 'info');
                   }}
@@ -1908,7 +1919,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                     ]);
                   }}
                   onDocumentCreated={(created) => {
-                    setDocuments((prev) => [created, ...prev]);
+                    if (!created || typeof created.id !== 'number') return;
+                    setDocuments((prev) => upsertDocumentById(prev, created));
                   }}
                   onNotificationAdded={(notif) => {
                     setNotifications((prev) => [notif, ...prev]);
@@ -2024,6 +2036,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
 
               {(screen === 'governance' ||
                 screen === 'approvals' ||
+                screen === 'verification' ||
                 screen === 'calendar' ||
                 screen === 'localization' ||
                 screen === 'versions') && (
@@ -2044,8 +2057,16 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onDocumentUpdated={(updated) => {
                     setDocuments((prev) => upsertDocumentById(prev, updated));
                   }}
+                  onDocumentsBulkUpdated={(updatedList) => {
+                    setDocuments((prev) =>
+                      (Array.isArray(updatedList) ? updatedList : [])
+                        .filter((item): item is HubDocument => Boolean(item && typeof item.id === 'number'))
+                        .reduce((acc, item) => upsertDocumentById(acc, item), prev),
+                    );
+                  }}
                   onDocumentCreated={(created) => {
-                    setDocuments((prev) => [created, ...prev]);
+                    if (!created || typeof created.id !== 'number') return;
+                    setDocuments((prev) => upsertDocumentById(prev, created));
                   }}
                   onApprovalLogged={(act) => {
                     setApprovalActions((prev) => [act, ...prev]);

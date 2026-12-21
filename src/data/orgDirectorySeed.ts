@@ -387,7 +387,7 @@ export const REAL_1CH_ORG_DIRECTORY: OrgPersonRecord[] = [
     managerUid: ORG_UIDS.AJAY_SAMUEL,
     country: 'India',
     location: 'India Hub',
-    role: 'presales',
+    role: 'admin',
     photoUrl: null,
   },
   {

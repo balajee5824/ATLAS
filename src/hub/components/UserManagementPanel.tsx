@@ -891,7 +891,7 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                   required
                   value={inviteEmail}
                   onChange={(e) => setInviteEmail(e.target.value)}
-                  placeholder="name@1cloudhub.com"
+                  placeholder="balajee.chandrasekar@1cloudhub.com"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
                 />
               </div>
@@ -1060,7 +1060,7 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                     setBulkReport(null);
                   }}
                   placeholder={
-                    'Paste one email per line, comma-separated emails, or CSV rows:\nemail,name,department\njane.tan@1cloudhub.com,Jane Tan,Presales\nryan.lim@1cloudhub.com,Ryan Lim,Sales'
+                    'Paste one email per line, comma-separated emails, or CSV rows:\nemail,name,department\najay.samuel@1cloudhub.com,Ajay Samuel A,Presales\ndevika@1cloudhub.com,Devika Varghese,Sales'
                   }
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono text-[11px] focus:outline-none focus:border-[#5B5BF5]"
                 />

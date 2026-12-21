@@ -311,6 +311,15 @@ export interface HubChatStep {
   detail?: string;
 }
 
+export type {
+  EnterpriseKnowledgeGraph,
+  KnowledgeGraphEdge,
+  KnowledgeGraphEdgeType,
+  KnowledgeGraphNode,
+  KnowledgeGraphNodeType,
+  KnowledgeGraphStats,
+} from '../utils/knowledgeGraph';
+
 export interface HubChatMessage {
   id: number;
   sessionId: number;
@@ -321,6 +330,9 @@ export interface HubChatMessage {
   steps?: HubChatStep[];
   knowledgeScope?: string;
   followUpSuggestions?: string[];
+  graphEntities?: string[];
+  conflictSummary?: string;
+  needsClarification?: boolean;
   latencyMs: number;
   createdAt: string;
 }

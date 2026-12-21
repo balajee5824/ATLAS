@@ -7,11 +7,12 @@ import {
   Layers,
   LayoutGrid,
   List,
+  Network,
   Search,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import type { HubCategory, HubCollection, HubDocument } from '../types';
+import type { HubCategory, HubCollection, HubDealKit, HubDocument } from '../types';
 import {
   DEAL_STAGES,
   INDUSTRIES,
@@ -35,12 +36,15 @@ import {
 import { VerificationBadge } from '../components/GleanBrand';
 import { StalenessBadge } from '../components/StalenessBadge';
 import { type BulkActionPayload, BulkActionsBar } from '../components/BulkActionsBar';
+import { KnowledgeGraphExplorer } from '../components/KnowledgeGraphExplorer';
 import { hasPermission } from '../../utils/rbac';
 
 interface KnowledgeLibraryProps {
   documents: HubDocument[];
   categories: HubCategory[];
   collections: HubCollection[];
+  dealKits?: HubDealKit[];
+  previewMode?: boolean;
   userRole: string;
   initialStalenessFilter?: ReviewStalenessFilter;
   bulkBusy?: boolean;
@@ -49,12 +53,15 @@ interface KnowledgeLibraryProps {
   onSummarizeDocument: (doc: HubDocument) => void;
   onDownloadDocument: (doc: HubDocument) => void;
   onNavigateUpload: () => void;
+  onAskAi?: (prompt: string) => void;
 }
 
 export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
   documents,
   categories,
   collections,
+  dealKits = [],
+  previewMode = false,
   userRole,
   initialStalenessFilter = 'all',
   bulkBusy = false,
@@ -63,6 +70,7 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
   onSummarizeDocument,
   onDownloadDocument,
   onNavigateUpload,
+  onAskAi,
 }) => {
   const [searchText, setSearchText] = useState('');
   const [selectedTaxSlug, setSelectedTaxSlug] = useState<string>('all');
@@ -82,7 +90,8 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
     initialStalenessFilter !== 'all' ? 'review_urgency' : 'default',
   );
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
-  const [viewMode, setViewMode] = useState<'table' | 'grid' | 'country'>('table');
+  const [viewMode, setViewMode] = useState<'table' | 'grid' | 'country' | 'graph'>('table');
+  const [graphFocusDocId, setGraphFocusDocId] = useState<number | null>(null);
 
   const canUpload = hasPermission(userRole, 'upload_documents');
   const canBulk = hasPermission(userRole, 'bulk_actions');
@@ -276,6 +285,20 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
               <Globe className="w-3.5 h-3.5" />
               <span>Country View</span>
             </button>
+            <button
+              type="button"
+              data-testid="library-knowledge-graph-tab"
+              onClick={() => {
+                setGraphFocusDocId(null);
+                setViewMode('graph');
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer inline-flex items-center gap-1.5 ${
+                viewMode === 'graph' ? 'bg-[#2F55FA] text-white' : 'text-neutral-600 hover:text-black'
+              }`}
+            >
+              <Network className="w-3.5 h-3.5" />
+              <span>Knowledge Graph</span>
+            </button>
           </div>
 
           {canUpload && (
@@ -291,7 +314,18 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
         </div>
       </div>
 
-      {/* Main Split: 1CloudHub Taxonomy Rail + Content */}
+      {viewMode === 'graph' ? (
+        <KnowledgeGraphExplorer
+          documents={documents}
+          collections={collections}
+          dealKits={dealKits}
+          initialFocusDocId={graphFocusDocId}
+          previewMode={previewMode}
+          onOpenDocument={onOpenDocument}
+          onAskAi={onAskAi}
+        />
+      ) : (
+      /* Main Split: 1CloudHub Taxonomy Rail + Content */
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* 1CloudHub A-F Taxonomy Sidebar */}
         <aside className="lg:col-span-3 bg-white rounded-2xl border border-black/10 p-4 space-y-4">
@@ -804,6 +838,17 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
                               <div className="inline-flex items-center gap-1">
                                 <button
                                   type="button"
+                                  onClick={() => {
+                                    setGraphFocusDocId(doc.id);
+                                    setViewMode('graph');
+                                  }}
+                                  title="Explore in Knowledge Graph"
+                                  className="p-1 rounded-lg hover:bg-[#EEF2FF] text-neutral-600 hover:text-[#2F55FA] cursor-pointer"
+                                >
+                                  <Network className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => onSummarizeDocument(doc)}
                                   title="Summarize & Ask AI"
                                   className="p-1 rounded-lg hover:bg-[#EEF2FF] text-[#2F55FA] cursor-pointer"
@@ -917,6 +962,17 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
                           <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
                             <button
                               type="button"
+                              onClick={() => {
+                                setGraphFocusDocId(doc.id);
+                                setViewMode('graph');
+                              }}
+                              className="text-neutral-600 font-medium hover:text-[#2F55FA] hover:underline cursor-pointer"
+                            >
+                              Graph
+                            </button>
+                            <span>·</span>
+                            <button
+                              type="button"
                               onClick={() => onSummarizeDocument(doc)}
                               className="text-[#2F55FA] font-medium hover:underline cursor-pointer"
                             >
@@ -953,6 +1009,7 @@ export const KnowledgeLibrary: React.FC<KnowledgeLibraryProps> = ({
           )}
         </div>
       </div>
+      )}
     </div>
   );
 };

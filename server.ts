@@ -5,7 +5,7 @@ import path from 'path';
 import multer from 'multer';
 import jwt from 'jsonwebtoken';
 import { createServer as createViteServer } from 'vite';
-import { and, desc, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   approvalActions,
@@ -87,11 +87,13 @@ import {
 import crypto from 'crypto';
 import {
   classifyAndExtractDocument,
+  generateConversationalReply,
   generateEmbedding,
   generateGroundedAnswer,
   generatePlatformAboutAnswer,
   getCachedQueryEmbedding,
   parseGeminiError,
+  streamConversationalReply,
   streamGroundedAnswer,
   streamPlatformAboutAnswer,
   streamSummarizeWholeDocument,
@@ -103,6 +105,7 @@ import {
   extractFullTextFromBuffer,
   isPlaceholderExtractedContent,
 } from './src/utils/extractDocumentText.ts';
+import { extractPdfFullTextServer } from './src/utils/serverPdfExtractor.ts';
 import {
   VALID_ROLES,
   canAssembleDeck,
@@ -135,23 +138,33 @@ import {
 } from './src/lib/pptxCompiler.ts';
 import {
   NO_ANSWER_COMPANY_SOURCE_MESSAGE,
+  broadenRetrievalSearch,
   buildConversationalRetrievalQuery,
   canDirectlyEditContent,
   canPublishAsset,
   canUserAccessDocument,
+  classifyConversationTurn,
   computeManagementKpis,
   computeNextQuarterlyReviewDate,
   computeVerifiedUntilDate,
   detectDuplicateDocument,
+  detectSourceConflictsAndVersions,
   evaluateRetrievalRelevance,
   isDocumentOutdated,
   isReviewApproaching,
+  matchesQueryDomainScope,
   parseCsvDataset,
   rankSearchResults,
   selectDistinctTopSources,
   validateGovernanceTransition,
   type SearchFilters,
 } from './src/utils/knowledgeEngine.ts';
+import {
+  buildEnterpriseKnowledgeGraph,
+  findGraphRelatedDocuments,
+  formatRepositoryLabel,
+  getNodeNeighborhood,
+} from './src/utils/knowledgeGraph.ts';
 import {
   PRIORITY_COUNTRIES,
   getRequiredOwnershipModel,
@@ -165,8 +178,53 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  limits: {
+    fileSize: 25 * 1024 * 1024,
+    fieldSize: 10 * 1024 * 1024,
+    fields: 50,
+  },
 });
+
+const handleSingleFileUpload: express.RequestHandler = (req, res, next) => {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    const sendUploadError = () => {
+      if (res.headersSent) return;
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'Uploaded file exceeds the 25 MB maximum size limit.' });
+          return;
+        }
+        if (err.code === 'LIMIT_FIELD_VALUE') {
+          res.status(413).json({ error: 'Uploaded form text exceeds the allowed size limit.' });
+          return;
+        }
+        res.status(400).json({ error: `Upload error: ${err.message}` });
+        return;
+      }
+      res.status(400).json({ error: 'Unable to parse uploaded file payload. Please retry.' });
+    };
+    // Drain any unread request stream bytes before responding so the proxy/browser
+    // receives the structured JSON error instead of an abrupt TCP connection reset.
+    if (!req.readableEnded) {
+      req.resume();
+      const timer = setTimeout(sendUploadError, 1500);
+      req.once('end', () => {
+        clearTimeout(timer);
+        sendUploadError();
+      });
+      req.once('close', () => {
+        clearTimeout(timer);
+        sendUploadError();
+      });
+    } else {
+      sendUploadError();
+    }
+  });
+};
 
 function sanitizeFileName(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'document.txt';
@@ -185,6 +243,101 @@ function resolveSafeUploadPath(fileName: string): string {
     throw new Error('Invalid upload path.');
   }
   return resolved;
+}
+
+function hasNonEmptyDiskFile(resolvedPath: string): boolean {
+  try {
+    if (!resolvedPath.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+      return false;
+    }
+    return fs.statSync(resolvedPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function unlinkSafeUploadFile(filePath: string | null | undefined): void {
+  if (!filePath) return;
+  try {
+    const resolved = path.resolve(filePath);
+    if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function streamDiskFileSafely(
+  resolvedPath: string,
+  mimeType: string,
+  dispositionHeader: string,
+  res: any,
+): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', dispositionHeader);
+  const stream = fs.createReadStream(resolvedPath);
+  stream.on('error', (streamErr) => {
+    console.error('Stream read error:', resolvedPath, streamErr);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to read stored document binary.' });
+    } else {
+      res.destroy(streamErr);
+    }
+  });
+  stream.pipe(res);
+}
+
+async function extractServerDocumentText(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string,
+): Promise<{ text: string; needsVisionBase64: boolean }> {
+  const lowerName = (fileName || '').toLowerCase();
+  const lowerMime = (mimeType || '').toLowerCase();
+  const isPdf = lowerMime === 'application/pdf' || lowerName.endsWith('.pdf');
+  const isImage = lowerMime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lowerName);
+
+  const withExtractionTimeout = async <T,>(promise: Promise<T>, timeoutMs = 25_000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Document text extraction timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  try {
+    if (isPdf) {
+      const pdfParsed = await withExtractionTimeout(extractPdfFullTextServer(buffer));
+      const clean = (pdfParsed?.text || '').trim();
+      return { text: clean, needsVisionBase64: clean.length < 40 };
+    }
+    const extracted = await withExtractionTimeout(extractFullTextFromBuffer(buffer, fileName, mimeType));
+    const clean = (extracted?.text || '').trim();
+    if (clean.length > 0) {
+      return { text: clean, needsVisionBase64: false };
+    }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(`Server extraction using fallback for "${fileName}" (${mimeType}): ${reason}`);
+  }
+
+  if (
+    lowerMime.startsWith('text/') ||
+    lowerMime === 'application/json' ||
+    /\.(txt|md|markdown|csv|json|eml|xml|html|log)$/i.test(lowerName)
+  ) {
+    return { text: buffer.toString('utf8').trim(), needsVisionBase64: false };
+  }
+
+  return { text: '', needsVisionBase64: isPdf || isImage };
 }
 
 const ALLOWED_ACCESS_LEVELS = new Set(['public', 'department', 'private', 'restricted']);
@@ -348,7 +501,7 @@ async function createHubNotification(params: {
     .insert(notifications)
     .values({
       recipientUid: params.recipientUid || 'all',
-      recipientEmail: params.recipientEmail || 'subscribers@1cloudhub.com',
+      recipientEmail: params.recipientEmail || 'sridhar@1cloudhub.com',
       eventType: params.eventType,
       title: params.title,
       message: params.message,
@@ -446,7 +599,7 @@ async function ensureReviewDueNotifications(
 
       await createHubNotification({
         recipientUid: ownerUser?.uid || 'all',
-        recipientEmail: ownerUser?.email || 'subscribers@1cloudhub.com',
+        recipientEmail: ownerUser?.email || 'sridhar@1cloudhub.com',
         eventType,
         title,
         message,
@@ -565,7 +718,7 @@ async function notifyTrackedCollectionsNewVersion(params: {
       const ownerUser = targetUid !== 'all' ? userByUid.get(targetUid) : undefined;
       await createHubNotification({
         recipientUid: targetUid,
-        recipientEmail: ownerUser?.email || 'subscribers@1cloudhub.com',
+        recipientEmail: ownerUser?.email || 'sridhar@1cloudhub.com',
         eventType: 'collection_version_updated',
         title: `New Version in "${col.name}": ${params.docTitle} (v${params.versionNumber})`,
         message: `${params.actor.fullName} published v${params.versionNumber} of "${params.docTitle}" inside tracked collection "${col.name}".${params.changeNote ? ` Note: ${params.changeNote}` : ''}`,
@@ -2023,7 +2176,7 @@ async function startServer() {
           })),
         rolloutMilestones: allMilestones,
         users: allUsers
-          .filter((u) => normalizeUserStatus(u.status) === 'active')
+          .filter((u) => normalizeUserStatus(u.status) === 'active' && u.uid !== 'demo-test-admin')
           .map((u) => ({
             id: u.id,
             uid: u.uid,
@@ -2067,7 +2220,7 @@ async function startServer() {
       await ensureDatabaseSeeded();
       const dbUser = await getOrCreateUser(
         req.user!.uid,
-        req.user!.email ?? 'user@1ch-enterprise.com',
+        req.user!.email ?? '',
         req.user!.name,
       );
 
@@ -2151,7 +2304,7 @@ async function startServer() {
         connectors: allConnectors.map(decorateConnector),
         notifications: userNotifs,
         rolloutMilestones: allMilestones,
-        users: allUsers,
+        users: allUsers.filter((u) => u.uid !== 'demo-test-admin' || dbUser.uid === 'demo-test-admin'),
         orgDirectory: validatedOrgDirectory,
         prompts: allPrompts,
         customApps: allCustomApps,
@@ -2873,10 +3026,15 @@ async function startServer() {
       const safeDownloadName = sanitizeFileName(doc.fileName || `${doc.title}.txt`);
       if (doc.storagePath) {
         const resolved = path.resolve(doc.storagePath);
-        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+        if (hasNonEmptyDiskFile(resolved)) {
           // Ensure disk-only legacy uploads get backed up into PostgreSQL asynchronously
           void ensureDocumentFileBackedUp(doc, resolved);
-          res.download(resolved, safeDownloadName);
+          streamDiskFileSafely(
+            resolved,
+            doc.mimeType || 'application/octet-stream',
+            `attachment; filename="${safeDownloadName}"`,
+            res,
+          );
           return;
         }
       }
@@ -2884,15 +3042,17 @@ async function startServer() {
       const pgBinary =
         (await loadDocumentBinaryFromDb(doc.id, doc.currentVersion)) ??
         (await loadDocumentBinaryFromDb(doc.id));
-      if (pgBinary) {
+      if (pgBinary && pgBinary.buffer.length > 0) {
         rehydrateDiskCacheBestEffort(doc.storagePath, pgBinary.buffer);
         res.setHeader('X-Atlas-Storage-Source', 'postgres');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Type', pgBinary.mimeType || doc.mimeType || 'application/octet-stream');
         res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
         res.send(pgBinary.buffer);
         return;
       }
 
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
       res.send(doc.content);
@@ -2948,16 +3108,26 @@ async function startServer() {
 
       if (targetVer.storagePath) {
         const resolved = path.resolve(targetVer.storagePath);
-        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
-          res.download(resolved, safeName);
+        if (hasNonEmptyDiskFile(resolved)) {
+          streamDiskFileSafely(
+            resolved,
+            targetVer.mimeType || doc.mimeType || 'application/octet-stream',
+            `attachment; filename="${safeName}"`,
+            res,
+          );
           return;
         }
       }
 
       if (targetVer.versionNumber === doc.currentVersion && doc.storagePath) {
         const resolved = path.resolve(doc.storagePath);
-        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
-          res.download(resolved, safeName);
+        if (hasNonEmptyDiskFile(resolved)) {
+          streamDiskFileSafely(
+            resolved,
+            targetVer.mimeType || doc.mimeType || 'application/octet-stream',
+            `attachment; filename="${safeName}"`,
+            res,
+          );
           return;
         }
       }
@@ -2967,9 +3137,10 @@ async function startServer() {
         (targetVer.versionNumber === doc.currentVersion
           ? await loadDocumentBinaryFromDb(docId)
           : null);
-      if (pgVersionBinary) {
+      if (pgVersionBinary && pgVersionBinary.buffer.length > 0) {
         rehydrateDiskCacheBestEffort(targetVer.storagePath, pgVersionBinary.buffer);
         res.setHeader('X-Atlas-Storage-Source', 'postgres');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Type', pgVersionBinary.mimeType || targetVer.mimeType || 'application/octet-stream');
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
         res.send(pgVersionBinary.buffer);
@@ -2979,6 +3150,7 @@ async function startServer() {
       const textFallbackName = /\.(txt|md|csv|json|log)$/i.test(safeName)
         ? safeName
         : `${safeName.replace(/\.[^.]+$/, '')}-v${targetVer.versionNumber}.txt`;
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${textFallbackName}"`);
       res.send(targetVer.content || `${targetVer.title}\n\n${targetVer.summary}`);
@@ -3353,6 +3525,78 @@ async function startServer() {
             `PostgreSQL document_files sync complete: ${backedUpCount} backed up from disk, ${canonicalSyncedCount} promoted to currentVersion, ${rehydratedCount} rehydrated to disk.`,
           );
         }
+
+        // Step D (PDF placeholder text backfill): ensure any uploaded PDFs whose content was a placeholder
+        // get full deterministic text extracted and indexed immediately
+        try {
+          const pdfCandidates = await db
+            .select({
+              id: documents.id,
+              title: documents.title,
+              fileName: documents.fileName,
+              mimeType: documents.mimeType,
+              currentVersion: documents.currentVersion,
+              storagePath: documents.storagePath,
+              content: documents.content,
+              summary: documents.summary,
+            })
+            .from(documents)
+            .where(
+              or(
+                ilike(documents.fileName, '%.pdf'),
+                eq(documents.mimeType, 'application/pdf'),
+              ),
+            );
+
+          let pdfBackfilled = 0;
+          for (const pdfDocRow of pdfCandidates) {
+            if (!isPlaceholderExtractedContent(pdfDocRow.content)) continue;
+            let pdfBuf: Buffer | null = null;
+            if (pdfDocRow.storagePath) {
+              const resolved = path.resolve(pdfDocRow.storagePath);
+              if (hasNonEmptyDiskFile(resolved)) {
+                pdfBuf = fs.readFileSync(resolved);
+              }
+            }
+            if (!pdfBuf) {
+              const pgBin =
+                (await loadDocumentBinaryFromDb(pdfDocRow.id, pdfDocRow.currentVersion)) ??
+                (await loadDocumentBinaryFromDb(pdfDocRow.id));
+              if (pgBin?.buffer?.length) pdfBuf = pgBin.buffer;
+            }
+            if (!pdfBuf || pdfBuf.length === 0) continue;
+
+            const extracted = await extractPdfFullTextServer(pdfBuf).catch(() => null);
+            const cleanText = (extracted?.text || '').trim();
+            if (!cleanText || isPlaceholderExtractedContent(cleanText)) continue;
+
+            const nextSummary =
+              pdfDocRow.summary && !isPlaceholderExtractedContent(pdfDocRow.summary)
+                ? pdfDocRow.summary
+                : cleanText.replace(/\s+/g, ' ').slice(0, 220);
+            const nextEmbedding = await generateEmbedding(
+              `${pdfDocRow.title}\n${nextSummary}\n${cleanText.slice(0, 4000)}`,
+              3500,
+            ).catch(() => null);
+
+            await db
+              .update(documents)
+              .set({
+                content: cleanText,
+                summary: nextSummary,
+                ...(nextEmbedding ? { embedding: nextEmbedding } : {}),
+                updatedAt: new Date(),
+              })
+              .where(eq(documents.id, pdfDocRow.id));
+            pdfBackfilled += 1;
+          }
+          if (pdfBackfilled > 0) {
+            invalidateDocumentCache();
+            console.log(`Backfilled full extracted text for ${pdfBackfilled} PDF document(s).`);
+          }
+        } catch (pdfBackfillErr) {
+          console.warn('Startup PDF text backfill skipped:', pdfBackfillErr);
+        }
       } catch (err) {
         console.warn('Startup bidirectional document_files sync skipped:', err);
       } finally {
@@ -3535,15 +3779,19 @@ async function startServer() {
       }
 
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
 
       if (doc && doc.storagePath) {
         const resolved = path.resolve(doc.storagePath);
-        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+        if (hasNonEmptyDiskFile(resolved)) {
           void ensureDocumentFileBackedUp(doc, resolved);
           const safeName = sanitizeFileName(doc.fileName || `${doc.title}.bin`);
-          res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
-          res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-          fs.createReadStream(resolved).pipe(res);
+          streamDiskFileSafely(
+            resolved,
+            doc.mimeType || 'application/octet-stream',
+            `inline; filename="${safeName}"`,
+            res,
+          );
           return;
         }
       }
@@ -3553,7 +3801,7 @@ async function startServer() {
         const pgBinary =
           (await loadDocumentBinaryFromDb(doc.id, doc.currentVersion)) ??
           (await loadDocumentBinaryFromDb(doc.id));
-        if (pgBinary) {
+        if (pgBinary && pgBinary.buffer.length > 0) {
           rehydrateDiskCacheBestEffort(doc.storagePath, pgBinary.buffer);
           const safeName = sanitizeFileName(doc.fileName || pgBinary.fileName || `${doc.title}.bin`);
           res.setHeader('X-Atlas-Storage-Source', 'postgres');
@@ -3571,7 +3819,7 @@ async function startServer() {
         const matched = files.find((f) => f.startsWith(`${idStr}-`));
         if (matched) {
           const fullPath = path.resolve(UPLOAD_DIR, matched);
-          if (fullPath.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(fullPath)) {
+          if (hasNonEmptyDiskFile(fullPath)) {
             void ensureDocumentFileBackedUp(doc, fullPath);
             const ext = matched.split('.').pop()?.toLowerCase() || '';
             let mime = 'application/octet-stream';
@@ -3579,9 +3827,12 @@ async function startServer() {
             else if (ext === 'docx') mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
             else if (ext === 'xlsx') mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
             else if (ext === 'pdf') mime = 'application/pdf';
-            res.setHeader('Content-Type', mime);
-            res.setHeader('Content-Disposition', `inline; filename="${sanitizeFileName(matched)}"`);
-            fs.createReadStream(fullPath).pipe(res);
+            streamDiskFileSafely(
+              fullPath,
+              mime,
+              `inline; filename="${sanitizeFileName(matched)}"`,
+              res,
+            );
             return;
           }
         }
@@ -3647,7 +3898,12 @@ async function startServer() {
       if (fs.existsSync(samplePath)) {
         res.setHeader('Content-Type', mime);
         res.setHeader('Content-Disposition', `inline; filename="${sampleFile}"`);
-        fs.createReadStream(samplePath).pipe(res);
+        const stream = fs.createReadStream(samplePath);
+        stream.on('error', (err) => {
+          console.error('Sample stream error:', samplePath, err);
+          if (!res.headersSent) res.status(500).json({ error: 'Failed to read sample asset.' });
+        });
+        stream.pipe(res);
         return;
       }
 
@@ -3687,13 +3943,17 @@ async function startServer() {
       }
 
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       const safeName = sanitizeFileName(targetVer.fileName || doc.fileName || `${doc.title}.bin`);
       if (targetVer.storagePath) {
         const resolved = path.resolve(targetVer.storagePath);
-        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
-          res.setHeader('Content-Type', targetVer.mimeType || doc.mimeType || 'application/octet-stream');
-          res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-          fs.createReadStream(resolved).pipe(res);
+        if (hasNonEmptyDiskFile(resolved)) {
+          streamDiskFileSafely(
+            resolved,
+            targetVer.mimeType || doc.mimeType || 'application/octet-stream',
+            `inline; filename="${safeName}"`,
+            res,
+          );
           return;
         }
       }
@@ -3703,7 +3963,7 @@ async function startServer() {
         (targetVer.versionNumber === doc.currentVersion
           ? await loadDocumentBinaryFromDb(docId)
           : null);
-      if (pgVerBinary) {
+      if (pgVerBinary && pgVerBinary.buffer.length > 0) {
         rehydrateDiskCacheBestEffort(targetVer.storagePath, pgVerBinary.buffer);
         res.setHeader('X-Atlas-Storage-Source', 'postgres');
         res.setHeader('Content-Type', targetVer.mimeType || pgVerBinary.mimeType || 'application/octet-stream');
@@ -5083,7 +5343,10 @@ async function startServer() {
 
 
 
-  app.post('/api/app/documents/upload', requireAuth, upload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/app/documents/upload', requireAuth, handleSingleFileUpload, async (req: AuthRequest, res) => {
+    let storagePath: string | null = null;
+    let createdDocId: number | null = null;
+
     try {
       await ensureDatabaseSeeded();
       const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
@@ -5103,6 +5366,8 @@ async function startServer() {
         : 'public';
       const submitForReview = req.body.submitForReview === 'true' || req.body.submitForReview === true;
       const runAiClassify = req.body.autoClassify !== 'false';
+      const rawIdempotencyKey = typeof req.body.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+      const idempotencyKey = /^[a-zA-Z0-9_-]{8,80}$/.test(rawIdempotencyKey) ? rawIdempotencyKey : '';
 
       if (!file && !bodyContent) {
         res.status(400).json({ error: 'Please attach a file or enter document text content.' });
@@ -5116,10 +5381,27 @@ async function startServer() {
         }
       }
 
+      if (idempotencyKey) {
+        const [existingIdempotent] = await db
+          .select()
+          .from(documents)
+          .where(
+            and(
+              eq(documents.ownerUid, dbUser.uid),
+              sql`${documents.extractedMetadata}->>'idempotencyKey' = ${idempotencyKey}`,
+            ),
+          )
+          .limit(1);
+        if (existingIdempotent) {
+          const { embedding: _emb, ...cleanExisting } = existingIdempotent;
+          res.status(200).json({ document: cleanExisting, duplicate: null, idempotentReplay: true });
+          return;
+        }
+      }
+
       const fileName = sanitizeFileName(file?.originalname || `${bodyTitle || 'untitled'}.md`);
       const mimeType = file?.mimetype || 'text/markdown';
       const fileSize = file?.size || Buffer.byteLength(bodyContent, 'utf8');
-      let storagePath: string | null = null;
       let extractedText = bodyContent;
       let base64Data: string | undefined;
 
@@ -5127,26 +5409,13 @@ async function startServer() {
         const dest = resolveSafeUploadPath(fileName);
         fs.writeFileSync(dest, file.buffer);
         storagePath = dest;
-        try {
-          const serverExtracted = await extractFullTextFromBuffer(file.buffer, fileName, mimeType);
-          if (serverExtracted?.text && serverExtracted.text.trim().length > 0) {
-            extractedText = serverExtracted.text.trim();
-          } else if (mimeType === 'application/pdf' || mimeType.startsWith('image/')) {
-            base64Data = file.buffer.toString('base64');
-          }
-        } catch (extractErr) {
-          console.warn('Server-side full text extraction fallback:', extractErr);
-          if (
-            mimeType.startsWith('text/') ||
-            mimeType === 'application/json' ||
-            fileName.endsWith('.md') ||
-            fileName.endsWith('.txt') ||
-            fileName.endsWith('.csv')
-          ) {
-            extractedText = file.buffer.toString('utf8');
-          } else if (mimeType === 'application/pdf' || mimeType.startsWith('image/')) {
-            base64Data = file.buffer.toString('base64');
-          }
+
+        const extractionResult = await extractServerDocumentText(file.buffer, fileName, mimeType);
+        if (extractionResult.text) {
+          extractedText = extractionResult.text;
+        }
+        if (extractionResult.needsVisionBase64 && file.buffer.length <= 15 * 1024 * 1024) {
+          base64Data = file.buffer.toString('base64');
         }
       }
 
@@ -5167,11 +5436,14 @@ async function startServer() {
         .map((t) => t.trim())
         .filter(Boolean);
       let categoryId: number | null = req.body.categoryId ? Number(req.body.categoryId) : null;
-      let extractedMetadata: Record<string, unknown> = { aiClassified: false };
+      let extractedMetadata: Record<string, unknown> = {
+        aiClassified: false,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      };
 
-      const classifyPromise =
+      const aiMeta =
         runAiClassify && process.env.GEMINI_API_KEY
-          ? classifyAndExtractDocument({
+          ? await classifyAndExtractDocument({
               title,
               fileName,
               mimeType,
@@ -5183,12 +5455,7 @@ async function startServer() {
               console.warn('AI auto-classification fallback:', parsedErr.status, parsedErr.message);
               return null;
             })
-          : Promise.resolve(null);
-
-      const initialEmbedSeed = `${title}\n${summary}\n${extractedText.slice(0, 4000)}`;
-      const embeddingPromise = generateEmbedding(initialEmbedSeed, 3500);
-
-      const [aiMeta, embedding] = await Promise.all([classifyPromise, embeddingPromise]);
+          : null;
 
       if (aiMeta) {
         if (aiMeta.extractedText && isPlaceholderExtractedContent(extractedText)) {
@@ -5212,6 +5479,7 @@ async function startServer() {
           aiClassified: true,
           keyEntities: aiMeta.keyEntities,
           suggestedCategory: aiMeta.suggestedCategory,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         };
       }
 
@@ -5221,6 +5489,10 @@ async function startServer() {
       if (!summary) {
         summary = extractedText.replace(/\s+/g, ' ').slice(0, 220);
       }
+
+      // Compute vector embedding after text extraction & AI enrichment complete
+      const finalEmbedSeed = `${title}\n${summary}\n${extractedText.slice(0, 4000)}`;
+      const embedding = await generateEmbedding(finalEmbedSeed, 3500);
 
       const duplicate = detectDuplicateDocument(title, extractedText, existingDocsRaw);
       const nextReviewDate = computeNextQuarterlyReviewDate();
@@ -5236,7 +5508,7 @@ async function startServer() {
       );
       const ownerName = String(req.body.ownerName || dbUser.fullName).trim();
       const reviewerName = String(req.body.reviewerName || ownershipRule.reviewerTeam).trim();
-      const approverName = String(req.body.approverName || 'Mei Lin Tan').trim();
+      const approverName = String(req.body.approverName || 'Geraldine Viji Cruz Xavio').trim();
       const assetKey =
         String(req.body.assetKey || '').trim() ||
         title
@@ -5294,6 +5566,7 @@ async function startServer() {
         })
         .returning();
 
+      createdDocId = created.id;
       invalidateDocumentCache();
 
       await db.insert(documentVersions).values({
@@ -5353,13 +5626,30 @@ async function startServer() {
       const { embedding: _emb, ...cleanCreated } = created;
       res.status(201).json({ document: cleanCreated, duplicate });
     } catch (error) {
-      console.error('Upload failed:', error);
+      console.error('Upload failed, rolling back partial artifacts:', error);
+      unlinkSafeUploadFile(storagePath);
+      if (createdDocId && isPgInt32Id(createdDocId)) {
+        try {
+          await db.delete(documentFiles).where(eq(documentFiles.documentId, createdDocId));
+          await db.delete(approvalActions).where(eq(approvalActions.documentId, createdDocId));
+          await db.delete(documentVersions).where(eq(documentVersions.documentId, createdDocId));
+          await db.delete(documents).where(eq(documents.id, createdDocId));
+          invalidateDocumentCache();
+        } catch (rollbackErr) {
+          console.error('Upload rollback cleanup failed:', createdDocId, rollbackErr);
+        }
+      }
       res.status(500).json({ error: 'Failed to upload and process document.' });
     }
   });
 
   // Replace / upload new file version without overwriting prior versions
-  app.post('/api/app/documents/:id/replace', requireAuth, upload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/app/documents/:id/replace', requireAuth, handleSingleFileUpload, async (req: AuthRequest, res) => {
+    let destPath: string | null = null;
+    let insertedVersionId: number | null = null;
+    let targetDocId: number | null = null;
+    let nextVersionNumber: number | null = null;
+
     try {
       await ensureDatabaseSeeded();
       const docId = Number(req.params.id);
@@ -5367,6 +5657,7 @@ async function startServer() {
         res.status(404).json({ error: 'Document not found.' });
         return;
       }
+      targetDocId = docId;
       const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
       if (!hasPermission(dbUser.role, 'edit_documents')) {
         res.status(403).json({
@@ -5431,24 +5722,10 @@ async function startServer() {
       const fileSize = file.size || file.buffer.length;
       const dest = resolveSafeUploadPath(fileName);
       fs.writeFileSync(dest, file.buffer);
+      destPath = dest;
 
-      let extractedText = '';
-      try {
-        const extracted = await extractFullTextFromBuffer(file.buffer, fileName, mimeType);
-        if (extracted?.text && extracted.text.trim().length > 0) {
-          extractedText = extracted.text.trim();
-        }
-      } catch {
-        // fallback below
-      }
-      if (!extractedText) {
-        if (
-          mimeType.startsWith('text/') ||
-          /\.(txt|md|markdown|csv|json|log)$/i.test(fileName)
-        ) {
-          extractedText = file.buffer.toString('utf8').trim();
-        }
-      }
+      const extractionResult = await extractServerDocumentText(file.buffer, fileName, mimeType);
+      let extractedText = extractionResult.text;
       if (!extractedText) {
         extractedText = `Uploaded file "${fileName}" (${mimeType}, ${fileSize} bytes).`;
       }
@@ -5467,6 +5744,7 @@ async function startServer() {
       const submitForReview = req.body.submitForReview === 'true' || req.body.submitForReview === true;
       const maxExistingVer = existingVersions.reduce((m, v) => Math.max(m, v.versionNumber), existing.currentVersion);
       const nextVerNum = Math.max(existing.currentVersion, maxExistingVer) + 1;
+      nextVersionNumber = nextVerNum;
       const nextStatus =
         submitForReview
           ? 'in_review'
@@ -5478,6 +5756,35 @@ async function startServer() {
         `${nextTitle}\n${nextSummary}\n${extractedText.slice(0, 4000)}`,
         3500,
       );
+
+      // Ensure baseline binary is preserved in PostgreSQL if it was only on disk before
+      if (existing.storagePath) {
+        const existingResolved = path.resolve(existing.storagePath);
+        if (hasNonEmptyDiskFile(existingResolved)) {
+          const alreadyStored = await loadDocumentBinaryFromDb(docId, existing.currentVersion);
+          if (!alreadyStored) {
+            await persistDocumentBinaryToDb({
+              documentId: docId,
+              versionNumber: existing.currentVersion,
+              fileName: existing.fileName,
+              mimeType: existing.mimeType,
+              buffer: fs.readFileSync(existingResolved),
+            });
+          }
+        }
+      }
+
+      // Persist replacement binary durably BEFORE mutating documents.currentVersion / documentVersions
+      const persistedNewVer = await persistDocumentBinaryToDb({
+        documentId: docId,
+        versionNumber: nextVerNum,
+        fileName,
+        mimeType,
+        buffer: file.buffer,
+      });
+      if (!persistedNewVer.ok && !persistedNewVer.skipped) {
+        throw new Error(`Failed to persist replacement version binary durably: ${persistedNewVer.error || 'database error'}`);
+      }
 
       await db
         .update(documentVersions)
@@ -5505,34 +5812,7 @@ async function startServer() {
           status: nextStatus,
         })
         .returning();
-
-      // Ensure baseline binary is preserved in PostgreSQL if it was only on disk before
-      if (existing.storagePath) {
-        const existingResolved = path.resolve(existing.storagePath);
-        if (existingResolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(existingResolved)) {
-          const alreadyStored = await loadDocumentBinaryFromDb(docId, existing.currentVersion);
-          if (!alreadyStored) {
-            await persistDocumentBinaryToDb({
-              documentId: docId,
-              versionNumber: existing.currentVersion,
-              fileName: existing.fileName,
-              mimeType: existing.mimeType,
-              buffer: fs.readFileSync(existingResolved),
-            });
-          }
-        }
-      }
-
-      const persistedNewVer = await persistDocumentBinaryToDb({
-        documentId: docId,
-        versionNumber: nextVerNum,
-        fileName,
-        mimeType,
-        buffer: file.buffer,
-      });
-      if (!persistedNewVer.ok && !persistedNewVer.skipped) {
-        throw new Error(`Failed to persist replacement version binary durably: ${persistedNewVer.error || 'database error'}`);
-      }
+      insertedVersionId = newVersion.id;
 
       const [updatedDoc] = await db
         .update(documents)
@@ -5586,7 +5866,29 @@ async function startServer() {
       const { embedding: _emb, ...cleanDoc } = updatedDoc;
       res.status(201).json({ document: cleanDoc, version: newVersion });
     } catch (error) {
-      console.error('Replace document version failed:', error);
+      console.error('Replace document version failed, rolling back version artifacts:', error);
+      unlinkSafeUploadFile(destPath);
+      if (targetDocId && nextVersionNumber) {
+        try {
+          await db
+            .delete(documentFiles)
+            .where(
+              and(
+                eq(documentFiles.documentId, targetDocId),
+                eq(documentFiles.versionNumber, nextVersionNumber),
+              ),
+            );
+        } catch {
+          // ignore
+        }
+      }
+      if (insertedVersionId) {
+        try {
+          await db.delete(documentVersions).where(eq(documentVersions.id, insertedVersionId));
+        } catch {
+          // ignore
+        }
+      }
       res.status(500).json({ error: 'Failed to upload new document version.' });
     }
   });
@@ -6255,11 +6557,11 @@ async function startServer() {
           department: 'Brand/Marketing',
           docType: master.docType,
           ownerUid: master.ownerUid || dbUser.uid,
-          ownerName: master.ownerName || 'Elena Vance',
+          ownerName: master.ownerName || 'Ajay Samuel A',
           ownerTeam: 'Brand/Marketing',
-          reviewerName: 'Elena Vance (Brand/Marketing)',
+          reviewerName: 'Ajay Samuel A',
           reviewerTeam: 'Brand/Marketing',
-          approverName: master.approverName || 'Mei Lin Tan',
+          approverName: master.approverName || 'Geraldine Viji Cruz Xavio',
           status: 'in_review',
           accessLevel: 'public',
           allowedDepartments: ['Brand/Marketing', 'Regional Sales', 'Sales'],
@@ -6578,6 +6880,7 @@ async function startServer() {
 
       let patch: Record<string, unknown> = { updatedAt: new Date() };
       if (action === 'verify') {
+        const nextUntil = computeVerifiedUntilDate(reminderPeriod);
         patch = {
           ...patch,
           verificationStatus: 'verified',
@@ -6585,7 +6888,9 @@ async function startServer() {
           verifiedByName: dbUser.fullName,
           verifiedAt: new Date(),
           verificationReminder: reminderPeriod,
-          verifiedUntil: computeVerifiedUntilDate(reminderPeriod),
+          verifiedUntil: nextUntil,
+          nextReviewDate: nextUntil,
+          isOutdated: false,
           verificationReason: '',
           verificationRequestedBy: '',
         };
@@ -6674,6 +6979,7 @@ async function startServer() {
           verifiedAt: now,
           verificationReminder: reminderPeriod,
           verifiedUntil,
+          nextReviewDate: verifiedUntil,
           verificationReason: '',
           verificationRequestedBy: '',
           isOutdated: false,
@@ -6726,6 +7032,9 @@ async function startServer() {
       const targetDocs = allDocs.filter((d) => {
         if (d.status === 'archived') return false;
         if (requestedIds && requestedIds.size > 0) return requestedIds.has(d.id);
+        if (['draft', 'in_review', 'approved', 'rejected'].includes(String(d.status || ''))) {
+          return false;
+        }
         const outdated = d.isOutdated || isDocumentOutdated(d.nextReviewDate, undefined, d.status);
         return outdated || d.verificationStatus === 'unverified';
       });
@@ -6766,7 +7075,7 @@ async function startServer() {
           .insert(notifications)
           .values({
             recipientUid,
-            recipientEmail: recipientUser?.email || 'governance-owners@1cloudhub.com',
+            recipientEmail: recipientUser?.email || 'sridhar@1cloudhub.com',
             eventType: 'verification_reminder',
             title: `Review Reminder: ${doc.title}`,
             message: `${dbUser.fullName} requested a freshness review for "${doc.title}" (${
@@ -8267,6 +8576,114 @@ async function startServer() {
     }
   });
 
+  const loadAuthorizedKnowledgeGraph = async (dbUser: typeof users.$inferSelect, allDocs?: CachedDocRow[]) => {
+    const [docsList, allCols, allColItems, allKits] = await Promise.all([
+      allDocs ? Promise.resolve(allDocs) : getCachedDocuments(),
+      db.select().from(collections),
+      db.select().from(collectionItems).orderBy(collectionItems.sortOrder, collectionItems.id),
+      db.select().from(dealKits),
+    ]);
+    const itemsByCol = new Map<number, Array<{ documentId?: number | null; title?: string }>>();
+    for (const item of allColItems) {
+      const list = itemsByCol.get(item.collectionId) ?? [];
+      list.push({ documentId: item.documentId, title: item.title });
+      itemsByCol.set(item.collectionId, list);
+    }
+    const hydratedCollections = allCols.map((c) => ({
+      id: c.id,
+      name: c.name,
+      description: c.description,
+      creatorName: c.creatorName,
+      items: itemsByCol.get(c.id) ?? [],
+    }));
+    const visibleDealKits = allKits
+      .filter((k) => k.isShared || k.creatorUid === dbUser.uid)
+      .map((k) => ({
+        id: k.id,
+        name: k.name,
+        description: k.description,
+        stage: k.stage,
+        audience: k.audience,
+        documentIds: Array.isArray(k.documentIds) ? k.documentIds : [],
+      }));
+
+    return buildEnterpriseKnowledgeGraph({
+      documents: docsList,
+      collections: hydratedCollections,
+      dealKits: visibleDealKits,
+      user: dbUser,
+    });
+  };
+
+  app.get('/api/app/knowledge-graph', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const sourceFilter =
+        typeof req.query.sourceApp === 'string' ? req.query.sourceApp.trim().toLowerCase() : 'all';
+      const focusDocId = req.query.focusDocId ? Number(req.query.focusDocId) : null;
+
+      const fullGraph = await loadAuthorizedKnowledgeGraph(dbUser);
+      if (!q && (!sourceFilter || sourceFilter === 'all') && !focusDocId) {
+        res.json({ graph: fullGraph });
+        return;
+      }
+
+      if (focusDocId && Number.isInteger(focusDocId)) {
+        const neighborhood = getNodeNeighborhood(fullGraph, `doc:${focusDocId}`, 2);
+        const filteredNodes = fullGraph.nodes.filter((n) => neighborhood.nodeIds.has(n.id));
+        const filteredEdges = fullGraph.edges.filter((e) => neighborhood.edgeIds.has(e.id));
+        res.json({
+          graph: {
+            ...fullGraph,
+            nodes: filteredNodes.length > 0 ? filteredNodes : fullGraph.nodes,
+            edges: filteredEdges.length > 0 ? filteredEdges : fullGraph.edges,
+          },
+        });
+        return;
+      }
+
+      const matchingIds = new Set<string>();
+      for (const n of fullGraph.nodes) {
+        const matchesSource =
+          !sourceFilter ||
+          sourceFilter === 'all' ||
+          n.sourceApp === sourceFilter ||
+          n.type !== 'document';
+        const matchesQ =
+          !q ||
+          n.label.toLowerCase().includes(q) ||
+          (n.sublabel || '').toLowerCase().includes(q) ||
+          (n.description || '').toLowerCase().includes(q);
+        if (matchesSource && matchesQ) {
+          matchingIds.add(n.id);
+        }
+      }
+      const expandedIds = new Set(matchingIds);
+      const keptEdges = fullGraph.edges.filter((e) => {
+        if (matchingIds.has(e.source) || matchingIds.has(e.target)) {
+          expandedIds.add(e.source);
+          expandedIds.add(e.target);
+          return true;
+        }
+        return false;
+      });
+      const keptNodes = fullGraph.nodes.filter((n) => expandedIds.has(n.id));
+
+      res.json({
+        graph: {
+          ...fullGraph,
+          nodes: keptNodes,
+          edges: keptEdges,
+        },
+      });
+    } catch (error) {
+      console.error('Knowledge graph build failed:', error);
+      res.status(500).json({ error: 'Failed to generate Knowledge Graph.' });
+    }
+  });
+
   const prepareAssistantContext = async (req: AuthRequest) => {
     const t0 = Date.now();
     await ensureDatabaseSeeded();
@@ -8344,8 +8761,21 @@ async function startServer() {
       sessionRow = newSession;
     }
 
+    const turnClassification =
+      !isPlatformQuestion && !appId && !attachedFileName
+        ? classifyConversationTurn(question, priorMessages)
+        : { kind: 'specific_query' as const, reason: 'Specific query', clarifyingQuestions: [] };
+
+    const isConversationalTurn =
+      !isPlatformQuestion &&
+      (turnClassification.kind === 'greeting_or_chitchat' ||
+        turnClassification.kind === 'clarification_needed');
+
     const contextual = buildConversationalRetrievalQuery(question, priorMessages);
-    const computeEmb = !isPlatformQuestion && shouldComputeQueryEmbedding(cachedDocuments, sourceFilter);
+    const computeEmb =
+      !isPlatformQuestion &&
+      !isConversationalTurn &&
+      shouldComputeQueryEmbedding(cachedDocuments, sourceFilter);
     const qEmb = computeEmb ? await getCachedQueryEmbedding(contextual.retrievalQuery) : [];
 
     const retrievalMs = Date.now() - t0;
@@ -8368,12 +8798,24 @@ async function startServer() {
       latencyMs: 0,
     });
 
-    let topSources: Array<CachedDocRow & { score: number; snippet: string }> = [];
+    type EnrichedSource = CachedDocRow & {
+      score: number;
+      snippet: string;
+      graphConnectionNote?: string;
+    };
+
+    let topSources: EnrichedSource[] = [];
     let attachedDataset:
       | { fileName: string; summaryText: string; tableMarkdown: string }
       | undefined;
     let steps: Array<{ phase: string; label: string; detail?: string }> = [];
     let noRelevantSource = false;
+    let graphEntitiesUsed: string[] = [];
+    let conflictNotes: string[] = [];
+    let recencyNotes: string[] = [];
+    let conflictSummary = '';
+    let accessibleRepos: string[] = [];
+    let sampleTopics: string[] = [];
 
     if (isPlatformQuestion) {
       steps = [
@@ -8383,13 +8825,49 @@ async function startServer() {
           detail: 'Answered from canonical 1CH ATLAS product & content governance overview',
         },
       ];
+    } else if (isConversationalTurn) {
+      const accessibleDocs = allDocs.filter((d) => canUserAccessDocument(dbUser, d));
+      accessibleRepos = Array.from(
+        new Set(accessibleDocs.map((d) => formatRepositoryLabel(d.sourceApp))),
+      ).slice(0, 8);
+      sampleTopics = Array.from(
+        new Set(
+          accessibleDocs
+            .flatMap((d) => [d.serviceLine, d.industry, d.subcategory])
+            .filter((v): v is string => Boolean(v && v !== 'General' && v !== 'Cross-Industry')),
+        ),
+      ).slice(0, 6);
+      steps = [
+        {
+          phase: 'Conversation',
+          label:
+            turnClassification.kind === 'greeting_or_chitchat'
+              ? 'Natural conversational exchange'
+              : 'Requesting quick clarification to narrow enterprise scope',
+          detail: turnClassification.reason,
+        },
+      ];
     } else {
-      const sourceLimit = mode === 'compare' || mode === 'summarize' ? 4 : 3;
+      const isListOrDiscovery = /\b(case\s*stud|success\s*stor|examples?|list|all|which|portfolio)\b/i.test(
+        contextual.retrievalQuery,
+      );
+      const sourceLimit = isListOrDiscovery ? 7 : mode === 'compare' || mode === 'summarize' ? 6 : 5;
+      const searchFilter = sourceFilter !== 'all' ? { sourceApp: sourceFilter } : {};
+
+      if (contextual.isFollowUp && contextual.previousTopic) {
+        steps.push({
+          phase: 'Context',
+          label: 'Carried forward session conversation context',
+          detail: `Continuing from: "${contextual.previousTopic}"`,
+        });
+      }
+
+      // Stage 1: Primary hybrid search across all authorized repositories
       const ranked = rankSearchResults(
         allDocs,
         dbUser,
         contextual.retrievalQuery,
-        sourceFilter !== 'all' ? { sourceApp: sourceFilter } : {},
+        searchFilter,
         qEmb,
       );
 
@@ -8398,11 +8876,18 @@ async function startServer() {
         ranked,
       });
 
-      topSources = selectDistinctTopSources(relevance.matchedSources, sourceLimit);
+      const primaryMatched = selectDistinctTopSources(relevance.matchedSources, sourceLimit);
+      topSources = primaryMatched.map((s) => ({ ...s }));
+      steps.push({
+        phase: 'Primary Search',
+        label:
+          primaryMatched.length > 0
+            ? `Found ${primaryMatched.length} direct matches across enterprise connectors`
+            : `No direct high-threshold match on initial query "${question.slice(0, 42)}"`,
+        detail: sourceFilter !== 'all' ? `Filtered to ${sourceFilter}` : 'All authorized enterprise repositories',
+      });
 
-      // For follow-up turns (e.g., "what about for the EU region?"), preserve access to
-      // previously cited documents in this thread if they are still accessible so the model
-      // can accurately compare or explain regional scope while staying grounded.
+      // Stage 2: Preserve prior thread cited docs for follow-up continuity
       if (contextual.isFollowUp && topSources.length < sourceLimit) {
         const priorCitedIds = new Set<number>();
         for (const msg of priorMessages.slice(-6)) {
@@ -8429,51 +8914,131 @@ async function startServer() {
         }
       }
 
-      if (contextual.isFollowUp && contextual.previousTopic) {
-        steps.push({
-          phase: 'Context',
-          label: 'Carried forward session conversation context',
-          detail: `Continuing from: "${contextual.previousTopic}"`,
-        });
+      // Stage 3: Knowledge Graph multi-hop expansion across connected repositories
+      const userGraph = await loadAuthorizedKnowledgeGraph(dbUser, allDocs);
+      const docById = new Map(allDocs.map((d) => [d.id, d]));
+      const graphHits = findGraphRelatedDocuments({
+        graph: userGraph,
+        seedDocIds: topSources.map((s) => s.id),
+        query: contextual.retrievalQuery,
+        excludeDocIds: new Set(topSources.map((s) => s.id)),
+        sourceAppFilter: sourceFilter,
+        limit: 4,
+      });
+
+      const strongGraphHits = relevance.sufficient
+        ? graphHits
+        : graphHits.filter((h) => h.graphScore >= 2.4);
+
+      if (strongGraphHits.length > 0) {
+        const addedFromGraph: EnrichedSource[] = [];
+        const maxGraphCap = sourceLimit + 1;
+        for (const hit of strongGraphHits) {
+          const cap = hit.crossRepository ? maxGraphCap : sourceLimit;
+          if (topSources.length + addedFromGraph.length >= cap) break;
+          const docRow = docById.get(hit.documentId);
+          if (!docRow || !canUserAccessDocument(dbUser, docRow)) continue;
+          if (!matchesQueryDomainScope(contextual.retrievalQuery, docRow)) continue;
+          addedFromGraph.push({
+            ...docRow,
+            score: Number((hit.graphScore + 1.5).toFixed(3)),
+            snippet: docRow.summary,
+            graphConnectionNote: hit.connectionReason,
+          });
+          for (const ent of hit.viaEntities) {
+            if (!graphEntitiesUsed.includes(ent)) graphEntitiesUsed.push(ent);
+          }
+        }
+        if (addedFromGraph.length > 0) {
+          topSources = [...topSources, ...addedFromGraph];
+          const crossRepoCount = addedFromGraph.filter(
+            (d) =>
+              primaryMatched.length === 0 ||
+              primaryMatched.every((p) => p.sourceApp !== d.sourceApp),
+          ).length;
+          steps.push({
+            phase: 'Knowledge Graph',
+            label: `Expanded via ${graphEntitiesUsed.slice(0, 3).join(', ') || 'connected entities'} (+${addedFromGraph.length} linked assets)`,
+            detail:
+              crossRepoCount > 0
+                ? `Surfaced ${crossRepoCount} cross-repository connections (${addedFromGraph.map((d) => formatRepositoryLabel(d.sourceApp)).join(', ')})`
+                : addedFromGraph.map((d) => d.title).slice(0, 2).join(', '),
+          });
+        }
       }
 
-      if (effectiveScope === 'company' && !attachedFileName && (!relevance.sufficient || topSources.length === 0)) {
+      // Collect Knowledge Graph entity & project anchors connected to the selected sources
+      if (topSources.length > 0) {
+        for (const srcDoc of topSources.slice(0, 4)) {
+          const nb = getNodeNeighborhood(userGraph, `doc:${srcDoc.id}`, 1);
+          if (!nb) continue;
+          for (const ent of [...nb.neighborsByType.entity, ...nb.neighborsByType.project]) {
+            if (!graphEntitiesUsed.includes(ent.label)) {
+              graphEntitiesUsed.push(ent.label);
+            }
+            if (graphEntitiesUsed.length >= 6) break;
+          }
+          if (graphEntitiesUsed.length >= 6) break;
+        }
+      }
+
+      // Stage 4: Automatic query-broadening fallback when strict initial results are sparse/empty
+      if ((!relevance.sufficient || topSources.length < 2) && effectiveScope === 'company') {
+        const broadened = broadenRetrievalSearch({
+          docs: allDocs,
+          user: dbUser,
+          query: contextual.retrievalQuery,
+          filters: searchFilter,
+          queryEmbedding: qEmb,
+          excludeIds: new Set(topSources.map((s) => s.id)),
+          limit: Math.max(1, sourceLimit - topSources.length),
+        });
+        if (broadened.length > 0) {
+          const addedBroad = broadened.slice(0, Math.max(1, sourceLimit - topSources.length));
+          topSources = [...topSources, ...addedBroad];
+          steps.push({
+            phase: 'Broadened Search',
+            label: `Automatically broadened search (+${addedBroad.length} supporting records)`,
+            detail: addedBroad.map((b) => `${b.title} (${b.matchedVia})`).slice(0, 2).join('; '),
+          });
+        }
+      }
+
+      // Final authoritative reranking & diversity cap
+      if (topSources.length > 1) {
+        const statusPriority = (st: string) =>
+          st === 'published' ? 0.65 : st === 'approved' ? 0.35 : st === 'in_review' ? 0.05 : -0.2;
+        topSources = [...topSources]
+          .sort((a, b) => b.score + statusPriority(b.status) - (a.score + statusPriority(a.status)))
+          .slice(0, sourceLimit);
+      }
+
+      if (effectiveScope === 'company' && !attachedFileName && topSources.length === 0) {
         noRelevantSource = true;
-        topSources = [];
-        steps.push(
-          {
-            phase: 'Searching',
-            label: `Searched company knowledge index for "${question.slice(0, 48)}"`,
-            detail: sourceFilter !== 'all' ? `Filtered to ${sourceFilter}` : 'All enterprise connectors',
-          },
-          {
-            phase: 'Relevance',
-            label: 'No company source met the minimum relevance threshold',
-            detail: `Top score ${relevance.rawTopScore.toFixed(2)} (threshold ${relevance.threshold.toFixed(1)}) — abstaining to prevent unsupported answers`,
-          },
-        );
+        steps.push({
+          phase: 'Relevance',
+          label: 'Exhaustive multi-step search found no verified matching source',
+          detail: `Top score ${relevance.rawTopScore.toFixed(2)} (threshold ${relevance.threshold.toFixed(1)}) — abstaining rather than guessing`,
+        });
       } else {
-        steps.push(
-          {
-            phase: 'Searching',
-            label:
-              effectiveScope === 'world'
-                ? `Searched company sources & general knowledge for "${question.slice(0, 48)}"`
-                : `Searched company knowledge index (${topSources.length} relevant assets)`,
-            detail: sourceFilter !== 'all' ? `Filtered to ${sourceFilter}` : 'All enterprise connectors',
-          },
-          {
-            phase: 'Reading',
-            label: `Reviewed ${topSources.length} verified records`,
-            detail:
-              topSources.length > 0
-                ? topSources
-                    .slice(0, 3)
-                    .map((s) => s.title)
-                    .join(', ')
-                : 'Using general external knowledge scope',
-          },
-        );
+        const conflictReport = detectSourceConflictsAndVersions(topSources);
+        conflictNotes = conflictReport.conflictNotes;
+        recencyNotes = conflictReport.recencyNotes;
+        conflictSummary = conflictReport.conflictNotes[0] || '';
+        if (conflictReport.hasConflicts || conflictReport.recencyNotes.length > 0) {
+          steps.push({
+            phase: 'Version & Conflict Check',
+            label: conflictReport.hasConflicts
+              ? `Detected ${conflictReport.conflictNotes.length} cross-source difference(s) to highlight`
+              : 'Verified latest official version priority across sources',
+            detail: conflictReport.summaryText.slice(0, 160),
+          });
+        }
+        steps.push({
+          phase: 'Reading',
+          label: `Synthesizing from ${topSources.length} authorized sources across ${Array.from(new Set(topSources.map((s) => formatRepositoryLabel(s.sourceApp)))).join(', ') || 'enterprise index'}`,
+          detail: topSources.slice(0, 3).map((s) => s.title).join(', '),
+        });
       }
 
       if (attachedFileName && attachedFileContent) {
@@ -8522,6 +9087,10 @@ async function startServer() {
       effectiveScope,
       customInstructions,
       isPlatformQuestion,
+      isConversationalTurn,
+      turnClassification,
+      accessibleRepos,
+      sampleTopics,
       noRelevantSource,
       contextual,
       sessionRow,
@@ -8529,6 +9098,10 @@ async function startServer() {
       historyPayload,
       userMsgInsertPromise,
       topSources,
+      graphEntitiesUsed: graphEntitiesUsed.slice(0, 6),
+      conflictNotes,
+      recencyNotes,
+      conflictSummary,
       attachedDataset,
       steps,
       retrievalMs,
@@ -8550,6 +9123,9 @@ async function startServer() {
         confidence: 'verified' | 'partial' | 'insufficient';
         citedSourceIds: number[];
         followUpSuggestions: string[];
+        conflictDetected?: boolean;
+        conflictSummary?: string;
+        needsClarification?: boolean;
         timings: AiGenerationTimings;
       };
       let citations: Array<{
@@ -8585,6 +9161,23 @@ async function startServer() {
           }),
         ]);
         ragResult = platformAnswer;
+      } else if (prepared.isConversationalTurn) {
+        const [, convoAnswer] = await Promise.all([
+          prepared.userMsgInsertPromise,
+          generateConversationalReply({
+            question: prepared.question,
+            turnKind:
+              prepared.turnClassification.kind === 'clarification_needed'
+                ? 'clarification_needed'
+                : 'greeting_or_chitchat',
+            history: prepared.historyPayload,
+            userName: prepared.dbUser.fullName,
+            accessibleRepos: prepared.accessibleRepos,
+            sampleTopics: prepared.sampleTopics,
+            clarifyingQuestions: prepared.turnClassification.clarifyingQuestions,
+          }),
+        ]);
+        ragResult = convoAnswer;
       } else {
         const [, grounded] = await Promise.all([
           prepared.userMsgInsertPromise,
@@ -8595,6 +9188,8 @@ async function startServer() {
             mode: prepared.mode,
             knowledgeScope: prepared.effectiveScope,
             customInstructions: prepared.customInstructions,
+            conflictNotes: prepared.conflictNotes,
+            recencyNotes: prepared.recencyNotes,
             attachedDataset: prepared.attachedDataset,
           }),
         ]);
@@ -8674,6 +9269,9 @@ async function startServer() {
         message: {
           ...assistantMsg,
           followUpSuggestions: ragResult.followUpSuggestions,
+          graphEntities: prepared.graphEntitiesUsed,
+          conflictSummary: ragResult.conflictSummary || prepared.conflictSummary || undefined,
+          needsClarification: ragResult.needsClarification,
         },
         timings,
       });
@@ -8688,7 +9286,7 @@ async function startServer() {
     const start = Date.now();
     const sse = initSseStream(req, res);
     try {
-      sse.send('status', { phase: 'Searching', label: 'Searching verified enterprise knowledge...' });
+      sse.send('status', { phase: 'Searching', label: 'Searching repositories & Knowledge Graph...' });
       const prepared = await prepareAssistantContext(req);
       if ('errorStatus' in prepared) {
         sse.send('error', { status: prepared.errorStatus || 500, error: prepared.errorMessage });
@@ -8699,6 +9297,8 @@ async function startServer() {
       sse.send('meta', {
         sessionId: prepared.sessionId,
         steps: prepared.steps,
+        graphEntities: prepared.graphEntitiesUsed,
+        conflictSummary: prepared.conflictSummary || undefined,
       });
 
       let ragResult: {
@@ -8706,6 +9306,9 @@ async function startServer() {
         confidence: 'verified' | 'partial' | 'insufficient';
         citedSourceIds: number[];
         followUpSuggestions: string[];
+        conflictDetected?: boolean;
+        conflictSummary?: string;
+        needsClarification?: boolean;
         timings: AiGenerationTimings;
       };
       let citations: Array<{
@@ -8737,7 +9340,9 @@ async function startServer() {
           phase: 'Generating',
           label: prepared.isPlatformQuestion
             ? 'Writing 1CH ATLAS overview...'
-            : `Synthesizing from ${prepared.topSources.length} verified sources...`,
+            : prepared.isConversationalTurn
+              ? 'Composing conversational reply...'
+              : `Synthesizing across ${prepared.topSources.length} authorized sources...`,
         });
 
         if (prepared.isPlatformQuestion) {
@@ -8754,6 +9359,27 @@ async function startServer() {
             ),
           ]);
           ragResult = platformAnswer;
+        } else if (prepared.isConversationalTurn) {
+          const [, convoAnswer] = await Promise.all([
+            prepared.userMsgInsertPromise,
+            streamConversationalReply(
+              {
+                question: prepared.question,
+                turnKind:
+                  prepared.turnClassification.kind === 'clarification_needed'
+                    ? 'clarification_needed'
+                    : 'greeting_or_chitchat',
+                history: prepared.historyPayload,
+                userName: prepared.dbUser.fullName,
+                accessibleRepos: prepared.accessibleRepos,
+                sampleTopics: prepared.sampleTopics,
+                clarifyingQuestions: prepared.turnClassification.clarifyingQuestions,
+                abortSignal: sse.signal,
+              },
+              (delta) => sse.send('delta', { text: delta }),
+            ),
+          ]);
+          ragResult = convoAnswer;
         } else {
           const [, grounded] = await Promise.all([
             prepared.userMsgInsertPromise,
@@ -8765,6 +9391,8 @@ async function startServer() {
                 mode: prepared.mode,
                 knowledgeScope: prepared.effectiveScope,
                 customInstructions: prepared.customInstructions,
+                conflictNotes: prepared.conflictNotes,
+                recencyNotes: prepared.recencyNotes,
                 attachedDataset: prepared.attachedDataset,
                 abortSignal: sse.signal,
               },
@@ -8848,6 +9476,9 @@ async function startServer() {
         message: {
           ...assistantMsg,
           followUpSuggestions: ragResult.followUpSuggestions,
+          graphEntities: prepared.graphEntitiesUsed,
+          conflictSummary: ragResult.conflictSummary || prepared.conflictSummary || undefined,
+          needsClarification: ragResult.needsClarification,
         },
         timings,
       });
@@ -9467,7 +10098,7 @@ async function startServer() {
         if (isDocumentOutdated(doc.nextReviewDate)) {
           const n = await createHubNotification({
             recipientUid: ownerUser?.uid || 'all',
-            recipientEmail: ownerUser?.email || 'subscribers@1cloudhub.com',
+            recipientEmail: ownerUser?.email || 'sridhar@1cloudhub.com',
             eventType: 'review_overdue',
             title: `Escalation — Overdue Quarterly Review: ${doc.title}`,
             message: `Quarterly review date (${doc.nextReviewDate}) passed. Escalated to owner ${doc.ownerName || 'Unassigned'} and Administrator by ${actor.fullName}.`,
@@ -9478,7 +10109,7 @@ async function startServer() {
         } else if (isReviewApproaching(doc.nextReviewDate, 21)) {
           const n = await createHubNotification({
             recipientUid: ownerUser?.uid || 'all',
-            recipientEmail: ownerUser?.email || 'subscribers@1cloudhub.com',
+            recipientEmail: ownerUser?.email || 'sridhar@1cloudhub.com',
             eventType: 'review_approaching',
             title: `Reminder — Upcoming Quarterly Review: ${doc.title}`,
             message: `Mandatory quarterly review due ${doc.nextReviewDate}. Owner ${doc.ownerName || 'Unassigned'} notified via in-app & email.`,
@@ -9529,7 +10160,7 @@ async function startServer() {
         db.select().from(orgSettings).where(eq(orgSettings.key, 'organization')).limit(1),
       ]);
       res.json({
-        users: allUsers,
+        users: allUsers.filter((u) => u.uid !== 'demo-test-admin' || actor.uid === 'demo-test-admin'),
         categories: allCats,
         auditLogs: logs,
         rolloutMilestones: milestones,
@@ -10234,6 +10865,11 @@ async function startServer() {
     console.log(`1CH ATLAS server running on http://0.0.0.0:${PORT}`);
     void syncDocumentBinariesWithPostgres();
   });
+  // Align Node HTTP keep-alive & request timeouts with GCP Cloud Run / reverse-proxy pools
+  // so idle pooled sockets are never closed mid-POST upload (prevents ERR_CONNECTION_RESET).
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 180_000;
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}; shutting down 1CH ATLAS server gracefully...`);

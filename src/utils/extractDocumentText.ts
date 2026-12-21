@@ -7,6 +7,18 @@ export interface ExtractedDocumentText {
   pageCount: number;
   pageUnit: 'Slide' | 'Page' | 'Sheet';
   hasSpeakerNotes?: boolean;
+  hasCharts?: boolean;
+  embeddedMediaCount?: number;
+}
+
+export interface ExtractedChartSummary {
+  chartFile: string;
+  title: string;
+  series: Array<{
+    name: string;
+    categories: string[];
+    values: string[];
+  }>;
 }
 
 function decodeXmlEntities(raw: string): string {
@@ -27,9 +39,66 @@ function decodeXmlEntities(raw: string): string {
     .replace(/\u00A0/g, ' ');
 }
 
+export function isOle2Binary(data: ArrayBuffer | Uint8Array): boolean {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.length < 8) return false;
+  return (
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
+/**
+ * Best-effort printable text extractor for legacy binary OLE2 (.doc / .ppt) files.
+ */
+export function extractOle2ReadableText(data: ArrayBuffer | Uint8Array): string {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const segments: string[] = [];
+  const seen = new Set<string>();
+
+  // Scan ASCII/Latin-1 printable runs >= 12 chars
+  let current = '';
+  const flushCurrent = () => {
+    if (current.length >= 16) {
+      const cleaned = current.replace(/\s+/g, ' ').trim();
+      if (
+        cleaned.length >= 12 &&
+        /[a-zA-Z]{3,}/.test(cleaned) &&
+        !/^(Root Entry|WordDocument|PowerPoint Document|SummaryInformation|DocumentSummaryInformation|Microsoft|Times New Roman|Arial|Calibri)$/i.test(
+          cleaned,
+        )
+      ) {
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          segments.push(cleaned);
+        }
+      }
+    }
+    current = '';
+  };
+
+  for (let i = 0; i < Math.min(bytes.length, 4_000_000); i++) {
+    const b = bytes[i];
+    if ((b >= 32 && b <= 126) || b === 9 || b === 10 || b === 13) {
+      current += String.fromCharCode(b);
+    } else {
+      flushCurrent();
+    }
+  }
+  flushCurrent();
+
+  return segments.slice(0, 600).join('\n').trim();
+}
+
 /**
  * Extracts all readable paragraphs from an Office Open XML part containing DrawingML `<a:p>` / `<a:t>` nodes
- * (used for PPTX slides, slide tables, SmartArt diagrams, and speaker notes).
+ * (used for PPTX slides, slide tables, SmartArt diagrams, Word textboxes, and speaker notes).
  */
 function extractDrawingMlParagraphs(xml: string): string[] {
   const paragraphs: string[] = [];
@@ -53,7 +122,87 @@ function extractDrawingMlParagraphs(xml: string): string[] {
 }
 
 /**
- * Extracts readable paragraphs from WordprocessingML `<w:p>` / `<w:t>` nodes as a fallback when mammoth returns empty.
+ * Extracts structured row lines (`cell1 | cell2 | ...`) from DrawingML `<a:tbl>` tables inside slides.
+ */
+function extractDrawingMlTableRows(xml: string): string[] {
+  const rows: string[] = [];
+  const tblMatches = xml.match(/<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g) || [];
+  for (const tblXml of tblMatches) {
+    const trMatches = tblXml.match(/<a:tr\b[^>]*>[\s\S]*?<\/a:tr>/g) || [];
+    for (const trXml of trMatches) {
+      const tcMatches = trXml.match(/<a:tc\b[^>]*>[\s\S]*?<\/a:tc>/g) || [];
+      const cells = tcMatches.map((tc) => extractDrawingMlParagraphs(tc).join(' ').trim());
+      if (cells.some((c) => c.length > 0)) {
+        rows.push(cells.join(' | '));
+      }
+    }
+  }
+  return rows;
+}
+
+/**
+ * Extracts chart title, series names, categories, and values from an OOXML `chart*.xml` part.
+ */
+export function parseOoxmlChartXml(chartXml: string, chartFile = 'chart.xml'): ExtractedChartSummary {
+  const titleBlock = chartXml.match(/<c:title\b[^>]*>[\s\S]*?<\/c:title>/)?.[0] || '';
+  const titleLines = titleBlock
+    ? [
+        ...extractDrawingMlParagraphs(titleBlock),
+        ...((titleBlock.match(/<c:v\b[^>]*>([\s\S]*?)<\/c:v>/g) || []).map((v) =>
+          decodeXmlEntities(v.replace(/<\/?c:v\b[^>]*>/g, '')).trim(),
+        )),
+      ].filter(Boolean)
+    : [];
+  const title = Array.from(new Set(titleLines)).join(' ').trim() || 'Embedded Chart';
+
+  const series: ExtractedChartSummary['series'] = [];
+  const serMatches = chartXml.match(/<c:ser\b[^>]*>[\s\S]*?<\/c:ser>/g) || [];
+  for (const serXml of serMatches) {
+    const txBlock = serXml.match(/<c:tx\b[^>]*>[\s\S]*?<\/c:tx>/)?.[0] || '';
+    const txVal = txBlock.match(/<c:v\b[^>]*>([\s\S]*?)<\/c:v>/)?.[1];
+    const name = txVal ? decodeXmlEntities(txVal).trim() : `Series ${series.length + 1}`;
+
+    const catBlock = serXml.match(/<c:cat\b[^>]*>[\s\S]*?<\/c:cat>/)?.[0] || '';
+    const categories = (catBlock.match(/<c:v\b[^>]*>([\s\S]*?)<\/c:v>/g) || [])
+      .map((m) => decodeXmlEntities(m.replace(/<\/?c:v\b[^>]*>/g, '')).trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
+    const valBlock =
+      serXml.match(/<c:val\b[^>]*>[\s\S]*?<\/c:val>/)?.[0] ||
+      serXml.match(/<c:yVal\b[^>]*>[\s\S]*?<\/c:yVal>/)?.[0] ||
+      '';
+    const values = (valBlock.match(/<c:v\b[^>]*>([\s\S]*?)<\/c:v>/g) || [])
+      .map((m) => decodeXmlEntities(m.replace(/<\/?c:v\b[^>]*>/g, '')).trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
+    series.push({ name, categories, values });
+  }
+
+  return { chartFile, title, series };
+}
+
+function formatChartSummaryLines(chart: ExtractedChartSummary): string[] {
+  const lines: string[] = [`[Chart: ${chart.title}]`];
+  for (const s of chart.series.slice(0, 12)) {
+    if (s.categories.length > 0 && s.values.length > 0) {
+      const pairs = s.categories
+        .slice(0, 12)
+        .map((c, idx) => `${c}: ${s.values[idx] ?? ''}`)
+        .join(', ');
+      lines.push(`${s.name} -> ${pairs}`);
+    } else if (s.values.length > 0) {
+      lines.push(`${s.name}: ${s.values.slice(0, 12).join(', ')}`);
+    } else {
+      lines.push(s.name);
+    }
+  }
+  return lines;
+}
+
+/**
+ * Extracts readable paragraphs from WordprocessingML `<w:p>` / `<w:t>` nodes as a fallback or supplement.
  */
 function extractWordXmlParagraphs(xml: string): string[] {
   const paragraphs: string[] = [];
@@ -88,11 +237,21 @@ function resolveZipRelativePath(baseDir: string, target: string): string {
 }
 
 /**
- * Full-deck PPTX extractor: reads every slide in numeric order (titles, body shapes, tables, diagrams)
- * plus any linked speaker notes (`notesSlide*.xml`) as one combined document.
+ * Full-deck PPTX extractor: reads every slide in numeric order (titles, body shapes, tables,
+ * embedded charts, SmartArt diagrams) plus any linked speaker notes (`notesSlide*.xml`).
  */
 export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promise<ExtractedDocumentText> {
-  const zip = await JSZip.loadAsync(data);
+  const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (isOle2Binary(uint8)) {
+    const legacyText = extractOle2ReadableText(uint8);
+    return {
+      text: legacyText,
+      pageCount: 1,
+      pageUnit: 'Slide',
+    };
+  }
+
+  const zip = await JSZip.loadAsync(uint8);
 
   const slideEntries = Object.keys(zip.files)
     .map((path) => {
@@ -102,8 +261,10 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
     .filter((entry): entry is { path: string; num: number } => entry !== null)
     .sort((a, b) => a.num - b.num);
 
+  const mediaFiles = Object.keys(zip.files).filter((p) => /^ppt\/media\//i.test(p));
   const slideBlocks: string[] = [];
   let hasSpeakerNotes = false;
+  let hasCharts = false;
 
   for (const slide of slideEntries) {
     const slideFile = zip.file(slide.path);
@@ -111,11 +272,12 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
 
     const slideXml = await slideFile.async('string');
     const slideLines = extractDrawingMlParagraphs(slideXml);
+    const tableLines = extractDrawingMlTableRows(slideXml);
 
-    // Also pull linked SmartArt diagram data and speaker notes from the slide's .rels file if present
     const relsPath = `ppt/slides/_rels/slide${slide.num}.xml.rels`;
     const relsFile = zip.file(relsPath);
     const diagramLines: string[] = [];
+    const chartLines: string[] = [];
     let notesLines: string[] = [];
 
     if (relsFile) {
@@ -135,7 +297,6 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
           const notesFile = zip.file(notesPath);
           if (notesFile) {
             const notesXml = await notesFile.async('string');
-            // Strip pure slide number placeholders (`<a:fld type="slidenum">`)
             const cleanedNotesXml = notesXml.replace(/<a:fld\b[^>]*type="slidenum"[^>]*>[\s\S]*?<\/a:fld>/g, '');
             const extractedNotes = extractDrawingMlParagraphs(cleanedNotesXml).filter(
               (line) => !/^\d+$/.test(line),
@@ -152,10 +313,17 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
             const diagramXml = await diagramFile.async('string');
             diagramLines.push(...extractDrawingMlParagraphs(diagramXml));
           }
+        } else if (relType.includes('/chart')) {
+          const chartPath = resolveZipRelativePath('ppt/slides', relTarget);
+          const chartFile = zip.file(chartPath);
+          if (chartFile) {
+            hasCharts = true;
+            const chartXml = await chartFile.async('string');
+            chartLines.push(...formatChartSummaryLines(parseOoxmlChartXml(chartXml, chartPath)));
+          }
         }
       }
     } else {
-      // Fallback: check matching notesSlideN.xml by index
       const fallbackNotes = zip.file(`ppt/notesSlides/notesSlide${slide.num}.xml`);
       if (fallbackNotes) {
         const notesXml = await fallbackNotes.async('string');
@@ -168,10 +336,9 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
       }
     }
 
-    // Deduplicate identical consecutive lines while preserving document order
     const combinedBody: string[] = [];
     const seenOnSlide = new Set<string>();
-    for (const line of [...slideLines, ...diagramLines]) {
+    for (const line of [...slideLines, ...tableLines, ...diagramLines, ...chartLines]) {
       if (!seenOnSlide.has(line)) {
         seenOnSlide.add(line);
         combinedBody.push(line);
@@ -196,16 +363,29 @@ export async function extractPptxFullText(data: ArrayBuffer | Uint8Array): Promi
     pageCount: slideEntries.length,
     pageUnit: 'Slide',
     hasSpeakerNotes,
+    hasCharts,
+    embeddedMediaCount: mediaFiles.length,
   };
 }
 
 /**
- * Full DOCX extractor: uses mammoth (works in Node Buffer and browser ArrayBuffer)
- * with direct Word XML fallback to capture headers, tables, and body paragraphs.
+ * Full DOCX extractor: uses mammoth plus direct OOXML extraction for headers, footers,
+ * footnotes, comments, DrawingML textboxes/SmartArt, and embedded charts.
  */
 export async function extractDocxFullText(data: ArrayBuffer | Uint8Array): Promise<ExtractedDocumentText> {
   const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (isOle2Binary(uint8)) {
+    const legacyText = extractOle2ReadableText(uint8);
+    return {
+      text: legacyText,
+      pageCount: Math.max(1, Math.ceil(legacyText.length / 2600)),
+      pageUnit: 'Page',
+    };
+  }
+
   let text = '';
+  let hasCharts = false;
+  let embeddedMediaCount = 0;
 
   try {
     const isNodeBuffer = typeof Buffer !== 'undefined' && Buffer.isBuffer(data);
@@ -221,52 +401,194 @@ export async function extractDocxFullText(data: ArrayBuffer | Uint8Array): Promi
     text = '';
   }
 
-  if (text.length < 40) {
-    try {
-      const zip = await JSZip.loadAsync(uint8);
-      const docXmlFile = zip.file('word/document.xml');
-      if (docXmlFile) {
-        const xml = await docXmlFile.async('string');
-        const paragraphs = extractWordXmlParagraphs(xml);
+  try {
+    const zip = await JSZip.loadAsync(uint8);
+    embeddedMediaCount = Object.keys(zip.files).filter((p) => /^word\/media\//i.test(p)).length;
+
+    const docXmlFile = zip.file('word/document.xml');
+    let docXml = '';
+    if (docXmlFile) {
+      docXml = await docXmlFile.async('string');
+      if (text.length < 40) {
+        const paragraphs = extractWordXmlParagraphs(docXml);
         if (paragraphs.length > 0) {
           text = paragraphs.join('\n');
         }
       }
-    } catch {
-      // ignore fallback errors
     }
+
+    // Supplement with DrawingML textboxes/shapes inside document.xml, plus headers, footers, diagrams, charts, notes
+    const extraBlocks: string[] = [];
+    const seenExtra = new Set(
+      text
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean),
+    );
+
+    if (docXml) {
+      const drawingLines = extractDrawingMlParagraphs(docXml).filter((l) => !seenExtra.has(l));
+      if (drawingLines.length > 0) {
+        drawingLines.forEach((l) => seenExtra.add(l));
+        extraBlocks.push(`[Document Diagrams & Textboxes]\n${drawingLines.join('\n')}`);
+      }
+    }
+
+    const headerFooterFiles = Object.keys(zip.files)
+      .filter((p) => /^word\/(header|footer|footnotes|endnotes|comments)\d*\.xml$/i.test(p))
+      .sort();
+    for (const partPath of headerFooterFiles) {
+      const f = zip.file(partPath);
+      if (!f) continue;
+      const xml = await f.async('string');
+      const lines = [...extractWordXmlParagraphs(xml), ...extractDrawingMlParagraphs(xml)].filter(
+        (l) => l.length > 1 && !seenExtra.has(l),
+      );
+      if (lines.length > 0) {
+        lines.forEach((l) => seenExtra.add(l));
+        const label = partPath.replace(/^word\/|\.xml$/gi, '');
+        extraBlocks.push(`[${label}]\n${lines.join('\n')}`);
+      }
+    }
+
+    const diagramFiles = Object.keys(zip.files)
+      .filter((p) => /^word\/diagrams\/data\d*\.xml$/i.test(p))
+      .sort();
+    for (const diagPath of diagramFiles) {
+      const f = zip.file(diagPath);
+      if (!f) continue;
+      const xml = await f.async('string');
+      const lines = extractDrawingMlParagraphs(xml).filter((l) => !seenExtra.has(l));
+      if (lines.length > 0) {
+        lines.forEach((l) => seenExtra.add(l));
+        extraBlocks.push(`[SmartArt Diagram]\n${lines.join('\n')}`);
+      }
+    }
+
+    const chartFiles = Object.keys(zip.files)
+      .filter((p) => /^word\/charts\/chart\d+\.xml$/i.test(p))
+      .sort();
+    for (const chartPath of chartFiles) {
+      const f = zip.file(chartPath);
+      if (!f) continue;
+      hasCharts = true;
+      const xml = await f.async('string');
+      const lines = formatChartSummaryLines(parseOoxmlChartXml(xml, chartPath));
+      if (lines.length > 0) {
+        extraBlocks.push(lines.join('\n'));
+      }
+    }
+
+    if (extraBlocks.length > 0) {
+      text = [text, ...extraBlocks].filter(Boolean).join('\n\n');
+    }
+  } catch {
+    // ignore zip supplement errors
   }
 
   return {
     text: text.trim(),
     pageCount: Math.max(1, Math.ceil(text.length / 2600)),
     pageUnit: 'Page',
+    hasCharts,
+    embeddedMediaCount,
   };
 }
 
 /**
- * Full XLSX / XLS / CSV extractor across all worksheets.
+ * Extracts embedded charts and drawing textboxes from `.xlsx` zip archives cleanly.
+ */
+export async function extractExcelVisualsMetadata(
+  data: ArrayBuffer | Uint8Array,
+): Promise<{ charts: ExtractedChartSummary[]; drawingTexts: string[]; comments: string[] }> {
+  const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const charts: ExtractedChartSummary[] = [];
+  const drawingTexts: string[] = [];
+  const comments: string[] = [];
+
+  if (uint8.length < 4 || uint8[0] !== 0x50 || uint8[1] !== 0x4b) {
+    return { charts, drawingTexts, comments };
+  }
+
+  try {
+    const zip = await JSZip.loadAsync(uint8);
+    const chartPaths = Object.keys(zip.files)
+      .filter((p) => /^xl\/charts\/chart\d+\.xml$/i.test(p))
+      .sort();
+    for (const cp of chartPaths) {
+      const f = zip.file(cp);
+      if (!f) continue;
+      const xml = await f.async('string');
+      charts.push(parseOoxmlChartXml(xml, cp));
+    }
+
+    const drawingPaths = Object.keys(zip.files)
+      .filter((p) => /^xl\/drawings\/drawing\d+\.xml$/i.test(p))
+      .sort();
+    for (const dp of drawingPaths) {
+      const f = zip.file(dp);
+      if (!f) continue;
+      const xml = await f.async('string');
+      drawingTexts.push(...extractDrawingMlParagraphs(xml));
+    }
+
+    const commentPaths = Object.keys(zip.files)
+      .filter((p) => /^xl\/comments\d*\.xml$/i.test(p))
+      .sort();
+    for (const cmp of commentPaths) {
+      const f = zip.file(cmp);
+      if (!f) continue;
+      const xml = await f.async('string');
+      const tMatches = xml.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+      for (const m of tMatches) {
+        const clean = decodeXmlEntities(m.replace(/<\/?t\b[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+        if (clean) comments.push(clean);
+      }
+    }
+  } catch {
+    // ignore zip inspection errors for non-zip spreadsheets (.xls / .csv)
+  }
+
+  return { charts, drawingTexts, comments };
+}
+
+/**
+ * Full XLSX / XLS / CSV extractor across all worksheets with formatted values.
  */
 export function extractSpreadsheetFullText(data: ArrayBuffer | Uint8Array): ExtractedDocumentText {
   const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data);
-  const workbook = XLSX.read(uint8, { type: 'array' });
+  let workbook: XLSX.WorkBook;
+  try {
+    workbook = XLSX.read(uint8, { type: 'array', cellDates: true });
+  } catch {
+    return { text: '', pageCount: 1, pageUnit: 'Sheet' };
+  }
   const sheetBlocks: string[] = [];
+  let totalChars = 0;
+  const MAX_TOTAL_CHARS = 120_000;
 
   for (let idx = 0; idx < workbook.SheetNames.length; idx++) {
+    if (totalChars >= MAX_TOTAL_CHARS) break;
     const sheetName = workbook.SheetNames[idx];
     const ws = workbook.Sheets[sheetName];
-    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1 });
+    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+      header: 1,
+      raw: false,
+      defval: '',
+    });
     const lines: string[] = [];
 
-    for (const row of rawRows.slice(0, 400)) {
+    for (const row of rawRows.slice(0, 1500)) {
       if (!Array.isArray(row)) continue;
       const cells = row.map((c) => String(c ?? '').replace(/\s+/g, ' ').trim());
       if (cells.some((c) => c.length > 0)) {
-        // Trim trailing empty cells
         while (cells.length > 0 && cells[cells.length - 1] === '') {
           cells.pop();
         }
-        lines.push(cells.join(' | '));
+        const line = cells.join(' | ');
+        lines.push(line);
+        totalChars += line.length + 1;
+        if (totalChars >= MAX_TOTAL_CHARS) break;
       }
     }
 
@@ -306,8 +628,8 @@ export function isPlaceholderExtractedContent(content: string | null | undefined
 }
 
 /**
- * Unified isomorphic extractor for PPTX, DOCX, XLSX/XLS, and plain text/Markdown/CSV/JSON buffers.
- * (PDF is handled via pdfjs-dist on client or direct Gemini PDF document input on server.)
+ * Unified isomorphic extractor for PPTX/PPT, DOCX/DOC, XLSX/XLS/CSV, and plain text/Markdown/JSON buffers.
+ * (PDF uses extractPdfFullTextServer on Node or extractPdfFullTextBrowser in browser.)
  */
 export async function extractFullTextFromBuffer(
   data: ArrayBuffer | Uint8Array,
@@ -317,14 +639,53 @@ export async function extractFullTextFromBuffer(
   const ext = (fileName || '').split('.').pop()?.toLowerCase() || '';
   const mime = (mimeType || '').toLowerCase();
 
-  if (ext === 'pptx' || mime.includes('presentationml')) {
+  if (ext === 'pptx' || ext === 'ppt' || mime.includes('presentationml') || mime.includes('powerpoint')) {
     return extractPptxFullText(data);
   }
-  if (ext === 'docx' || mime.includes('wordprocessingml')) {
+  if (ext === 'docx' || ext === 'doc' || mime.includes('wordprocessingml') || mime.includes('msword')) {
     return extractDocxFullText(data);
   }
-  if (ext === 'xlsx' || ext === 'xls' || mime.includes('spreadsheetml') || mime.includes('ms-excel')) {
-    return extractSpreadsheetFullText(data);
+  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv' || mime.includes('spreadsheetml') || mime.includes('ms-excel')) {
+    const base = extractSpreadsheetFullText(data);
+    let baseText = base.text;
+    if (!baseText && (ext === 'xlsx' || mime.includes('spreadsheetml'))) {
+      try {
+        const zip = await JSZip.loadAsync(data);
+        const xmlTexts: string[] = [];
+        for (const [entryPath, file] of Object.entries(zip.files)) {
+          if (file.dir) continue;
+          if (/^xl\/(sharedStrings|worksheets\/sheet\d+)\.xml$/i.test(entryPath)) {
+            const xml = await file.async('string');
+            const stripped = xml
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (stripped) xmlTexts.push(stripped);
+          }
+        }
+        if (xmlTexts.length > 0) {
+          baseText = xmlTexts.join('\n').slice(0, 120_000);
+        }
+      } catch {
+        // non-zip or unreadable archive
+      }
+    }
+    const visuals = await extractExcelVisualsMetadata(data);
+    const extraParts: string[] = [];
+    for (const ch of visuals.charts) {
+      extraParts.push(formatChartSummaryLines(ch).join('\n'));
+    }
+    if (visuals.drawingTexts.length > 0) {
+      extraParts.push(`[Workbook Diagrams & Callouts]\n${Array.from(new Set(visuals.drawingTexts)).join('\n')}`);
+    }
+    if (visuals.comments.length > 0) {
+      extraParts.push(`[Workbook Cell Comments]\n${Array.from(new Set(visuals.comments)).join('\n')}`);
+    }
+    return {
+      ...base,
+      text: [baseText, ...extraParts].filter(Boolean).join('\n\n'),
+      hasCharts: visuals.charts.length > 0,
+    };
   }
   if (
     ['md', 'txt', 'csv', 'json', 'eml', 'xml', 'html'].includes(ext) ||

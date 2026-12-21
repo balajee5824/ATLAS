@@ -1,13 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bell,
-  CalendarClock,
   CheckCircle2,
   Clock,
   Globe,
   History,
-  Mail,
   Send,
   ShieldCheck,
   UserCheck,
@@ -17,7 +14,11 @@ import {
 } from 'lucide-react';
 import { hubApi } from '../api';
 import { isSessionExpiredError } from '../../lib/firebase';
-import { isReviewApproaching } from '../../utils/knowledgeEngine';
+import {
+  getLiveVerificationTasksCount,
+  isPendingPublishWorkflowStatus,
+  isReviewApproaching,
+} from '../../utils/knowledgeEngine';
 import { PRIORITY_COUNTRIES } from '../../utils/taxonomy';
 import { canAccessScreen, hasPermission } from '../../utils/rbac';
 import type {
@@ -31,9 +32,10 @@ import type {
 } from '../types';
 import { DocumentFileIcon, StatusIndicator, formatDateTime, formatShortDate } from '../sourceMeta';
 import { GleanStarfieldModal, VerificationBadge } from '../components/GleanBrand';
+import { VerificationHub } from './VerificationHub';
 
 interface GovernanceHubProps {
-  screen: 'governance' | 'approvals' | 'calendar' | 'localization' | 'versions';
+  screen: 'governance' | 'approvals' | 'verification' | 'calendar' | 'localization' | 'versions';
   user: HubUser;
   users: HubUser[];
   collections: HubCollection[];
@@ -43,10 +45,11 @@ interface GovernanceHubProps {
   notifications: HubNotification[];
   previewMode: boolean;
   onNavigate: (screen: HubScreen) => void;
-  onOpenDocument: (docId: number, mode: 'doc-preview' | 'doc-details') => void;
+  onOpenDocument: (docId: number, mode?: 'doc-preview' | 'doc-details') => void;
   onCollectionsChange: (next: HubCollection[]) => void;
   onShowToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
   onDocumentUpdated: (doc: HubDocument) => void;
+  onDocumentsBulkUpdated?: (docs: HubDocument[]) => void;
   onDocumentCreated: (doc: HubDocument) => void;
   onApprovalLogged: (action: HubApprovalAction) => void;
   onNotificationsUpdated: (next: HubNotification[]) => void;
@@ -108,15 +111,13 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
   onCollectionsChange,
   onShowToast,
   onDocumentUpdated,
+  onDocumentsBulkUpdated,
   onDocumentCreated,
   onApprovalLogged,
   onNotificationsUpdated,
   onRequireSignIn,
 }) => {
   const [busyDocId, setBusyDocId] = useState<number | null>(null);
-  const [remindingDocId, setRemindingDocId] = useState<number | null>(null);
-  const [remindedDocIds, setRemindedDocIds] = useState<Set<number>>(() => new Set());
-  const [busyEscalation, setBusyEscalation] = useState(false);
   const [commentMap, setCommentMap] = useState<Record<number, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -215,16 +216,24 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
     if (approvalQueueFilter === 'rejected') return rejectedDocs;
     return allQueueDocs;
   }, [approvalQueueFilter, awaitingReviewDocs, awaitingApprovalDocs, rejectedDocs, allQueueDocs]);
+  const liveDocs = useMemo(
+    () => documents.filter((d) => !isPendingPublishWorkflowStatus(d.status)),
+    [documents],
+  );
   const overdueDocs = useMemo(
-    () => activeDocs.filter((d) => d.isOutdated),
-    [activeDocs],
+    () => liveDocs.filter((d) => d.isOutdated),
+    [liveDocs],
   );
   const nearingReviewDocs = useMemo(
     () =>
-      activeDocs.filter(
+      liveDocs.filter(
         (d) => !d.isOutdated && isReviewApproaching(d.nextReviewDate, 21),
       ),
-    [activeDocs],
+    [liveDocs],
+  );
+  const liveVerifyCount = useMemo(
+    () => getLiveVerificationTasksCount(documents),
+    [documents],
   );
 
   const canApprove = hasPermission(user.role, 'approve_governance');
@@ -268,80 +277,45 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
     }
   };
 
-  const handleRunReviewEscalations = async () => {
+  const handleApproveAndPublish = async (docId: number) => {
     if (previewMode) {
       onRequireSignIn();
       return;
     }
-    setBusyEscalation(true);
+    setBusyDocId(docId);
     setNotice(null);
     setError(null);
     try {
-      const res = await hubApi.triggerReviewEscalations();
-      if (res.notifications.length > 0) {
-        onNotificationsUpdated([...res.notifications, ...notifications]);
-      }
+      const comment = commentMap[docId]?.trim() || undefined;
+      const approveRes = await hubApi.governanceAction(docId, {
+        action: 'approved',
+        comment,
+      });
+      onApprovalLogged(approveRes.approvalAction);
+
+      const pubRes = await hubApi.governanceAction(docId, {
+        action: 'published',
+        comment,
+      });
+      onDocumentUpdated(pubRes.document);
+      onApprovalLogged(pubRes.approvalAction);
+      const nextNotifs = [
+        ...(pubRes.notification ? [pubRes.notification] : []),
+        ...(approveRes.notification ? [approveRes.notification] : []),
+        ...notifications,
+      ];
+      onNotificationsUpdated(nextNotifs);
       setNotice(
-        res.createdCount > 0
-          ? `Dispatched ${res.createdCount} quarterly review reminder & escalation notification(s).`
-          : 'All quarterly review schedules are currently up to date; no new escalations required.',
+        `Approved and published "${pubRes.document.title}" as official v${pubRes.document.currentVersion} (auto-verified for 90 days).`,
       );
     } catch (err) {
       if (isSessionExpiredError(err)) {
         setError(null);
       } else {
-        setError(err instanceof Error ? err.message : 'Unable to trigger review reminders.');
+        setError(err instanceof Error ? err.message : 'Unable to approve & publish document.');
       }
     } finally {
-      setBusyEscalation(false);
-    }
-  };
-
-  const handleRemindDocumentOwner = async (doc: HubDocument) => {
-    if (previewMode) {
-      onRequireSignIn();
-      return;
-    }
-    setRemindingDocId(doc.id);
-    setNotice(null);
-    setError(null);
-    try {
-      const res = await hubApi.sendVerificationReminders({
-        documentIds: [doc.id],
-        force: true,
-      });
-      if (res.notifications && res.notifications.length > 0) {
-        onNotificationsUpdated([...res.notifications, ...notifications]);
-      }
-      setRemindedDocIds((prev) => {
-        const next = new Set(prev);
-        next.add(doc.id);
-        return next;
-      });
-      onShowToast(
-        `Sent review reminder to ${doc.ownerName || 'document owner'} for "${doc.title}".`,
-        'success',
-      );
-    } catch (err) {
-      if (!isSessionExpiredError(err)) {
-        const msg = err instanceof Error ? err.message : 'Unable to send owner reminder.';
-        setError(msg);
-        onShowToast(msg, 'error');
-      }
-    } finally {
-      setRemindingDocId(null);
-    }
-  };
-
-  const handleMarkNotificationRead = async (notif: HubNotification) => {
-    if (previewMode || notif.isRead) return;
-    try {
-      const res = await hubApi.markNotificationRead(notif.id);
-      onNotificationsUpdated(
-        notifications.map((n) => (n.id === notif.id ? res.notification : n)),
-      );
-    } catch {
-      // non-fatal
+      setBusyDocId(null);
     }
   };
 
@@ -387,21 +361,24 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
 
   const screenTitle =
     screen === 'approvals'
-      ? 'Approval Inbox'
-      : screen === 'calendar'
-        ? 'Quarterly Review Calendar & Alerts'
+      ? 'Publish Approvals'
+      : screen === 'verification' || screen === 'calendar'
+        ? 'Freshness & Verification'
         : screen === 'localization'
           ? 'Country Localization & Brand Governance'
           : screen === 'versions'
             ? 'Immutable Version Ledger'
-            : 'Content Governance & Ownership';
+            : 'Ownership & Governance Overview';
+
+  const isFreshnessTab = screen === 'verification' || screen === 'calendar';
+  const isOverviewGroup = screen === 'governance' || screen === 'versions';
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
         <div>
           <p className="font-mono-identia text-[11px] uppercase tracking-wider text-neutral-500">
-            Module 5 · Draft → Review → Approve → Publish → Notify → Quarterly Review
+            Reviews &amp; Governance · Publish Gatekeeper + Ongoing Content Freshness
           </p>
           <h1 className="text-2xl font-normal tracking-[-0.02em] text-black mt-0.5">
             {screenTitle}
@@ -411,12 +388,27 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
         <div className="inline-flex flex-wrap xl:flex-nowrap rounded-xl border border-black/10 bg-white p-1 self-start xl:self-auto gap-0.5 shrink-0">
           {(
             [
-              { id: 'governance', label: 'Dashboard' },
-              { id: 'approvals', label: `Approvals (${awaitingReviewDocs.length})` },
-              { id: 'calendar', label: `Calendar (${overdueDocs.length + nearingReviewDocs.length})` },
-              { id: 'localization', label: 'Localization' },
-              { id: 'versions', label: 'Versions' },
-            ] as const
+              {
+                id: 'approvals' as const,
+                label: `Publish Approvals (${awaitingReviewDocs.length})`,
+                active: screen === 'approvals',
+              },
+              {
+                id: 'verification' as const,
+                label: `Freshness & Verify (${liveVerifyCount})`,
+                active: isFreshnessTab,
+              },
+              {
+                id: 'localization' as const,
+                label: 'Localization',
+                active: screen === 'localization',
+              },
+              {
+                id: 'governance' as const,
+                label: 'Overview & History',
+                active: isOverviewGroup,
+              },
+            ]
           )
             .filter((tab) => canAccessScreen(user.role, tab.id))
             .map((tab) => (
@@ -424,8 +416,8 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => onNavigate(tab.id)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                  screen === tab.id ? 'bg-black text-white' : 'text-neutral-600 hover:text-black'
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                  tab.active ? 'bg-black text-white' : 'text-neutral-600 hover:text-black'
                 }`}
               >
                 {tab.label}
@@ -433,6 +425,29 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
             ))}
         </div>
       </div>
+
+      {isOverviewGroup && canApprove && (
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-black/10 bg-white">
+          <button
+            type="button"
+            onClick={() => onNavigate('governance')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+              screen === 'governance' ? 'bg-[#EEF0FF] text-[#4C4CDE]' : 'text-neutral-600 hover:text-black'
+            }`}
+          >
+            Ownership &amp; Accountability
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('versions')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+              screen === 'versions' ? 'bg-[#EEF0FF] text-[#4C4CDE]' : 'text-neutral-600 hover:text-black'
+            }`}
+          >
+            Immutable Version Ledger ({documentVersions.length})
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start justify-between gap-3 leading-relaxed">
@@ -734,10 +749,10 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigate('calendar')}
+                  onClick={() => onNavigate('verification')}
                   className="text-xs font-medium text-black hover:underline cursor-pointer"
                 >
-                  Open Calendar →
+                  Open Freshness &amp; Verify →
                 </button>
               </div>
               <div className="divide-y divide-black/10">
@@ -954,19 +969,30 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         {doc.status === 'in_review' && canApprove && (
                           <>
+                            {!missingOwner && canPublish && (
+                              <button
+                                type="button"
+                                disabled={busyDocId === doc.id}
+                                onClick={() => void handleApproveAndPublish(doc.id)}
+                                title="Approves and immediately publishes as the official verified version"
+                                className="px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                              >
+                                Approve &amp; Publish
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={busyDocId === doc.id}
                               onClick={() => runAction(doc.id, 'approved')}
-                              className="px-3.5 py-2 rounded-lg bg-black text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                              className="px-3.5 py-2 rounded-lg bg-black text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                             >
-                              Approve
+                              Approve Only
                             </button>
                             <button
                               type="button"
                               disabled={busyDocId === doc.id}
                               onClick={() => runAction(doc.id, 'changes_requested')}
-                              className="px-3.5 py-2 rounded-lg border border-black/15 text-xs font-medium text-black hover:bg-[#f4f2f1] cursor-pointer"
+                              className="px-3.5 py-2 rounded-lg border border-black/15 text-xs font-medium text-black hover:bg-[#f4f2f1] cursor-pointer whitespace-nowrap"
                             >
                               Request Changes
                             </button>
@@ -974,7 +1000,7 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
                               type="button"
                               disabled={busyDocId === doc.id}
                               onClick={() => runAction(doc.id, 'rejected')}
-                              className="px-3.5 py-2 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
+                              className="px-3.5 py-2 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                             >
                               Reject
                             </button>
@@ -1015,193 +1041,21 @@ export const GovernanceHub: React.FC<GovernanceHubProps> = ({
         </div>
       )}
 
-      {/* TAB 3: QUARTERLY REVIEW CALENDAR & NOTIFICATIONS */}
-      {screen === 'calendar' && (
-        <div className="space-y-6">
-          <div className="bg-white rounded-2xl border border-black/10 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <CalendarClock className="w-5 h-5 text-[#ea7a3c] shrink-0 mt-0.5" />
-              <div>
-                <h2 className="text-sm font-medium text-black">
-                  Mandatory Quarterly (90-Day) Content Review Cycle
-                </h2>
-                <p className="text-xs text-neutral-600 mt-0.5">
-                  Automatically alerts owners ahead of quarterly review deadlines and escalates overdue reviews to Content Approvers.
-                </p>
-              </div>
-            </div>
-            {canApprove && (
-              <button
-                type="button"
-                disabled={busyEscalation}
-                onClick={handleRunReviewEscalations}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-black text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-50 shrink-0 cursor-pointer"
-              >
-                <Bell className="w-3.5 h-3.5" />
-                <span>
-                  {busyEscalation ? 'Checking...' : 'Run Review Reminders & Escalations'}
-                </span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Scheduled & Overdue Reviews */}
-            <div className="lg:col-span-7 space-y-4">
-              <div className="bg-white rounded-2xl border border-black/10 overflow-hidden">
-                <div className="px-6 py-4 border-b border-black/10 flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-medium text-black">
-                    Upcoming &amp; Overdue Review Schedule
-                  </h3>
-                  <span className="text-xs text-neutral-500 tabular-nums">
-                    {overdueDocs.length} overdue · {nearingReviewDocs.length} nearing
-                  </span>
-                </div>
-                <div className="divide-y divide-black/10">
-                  {[...overdueDocs, ...nearingReviewDocs, ...unownedDocs]
-                    .filter((d, idx, arr) => arr.findIndex((x) => x.id === d.id) === idx)
-                    .map((doc) => (
-                      <div
-                        key={doc.id}
-                        className="px-6 py-3.5 flex items-center justify-between gap-4 text-xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <button
-                            type="button"
-                            onClick={() => onOpenDocument(doc.id, 'doc-details')}
-                            className="font-medium text-black hover:underline text-left truncate block w-full cursor-pointer"
-                          >
-                            {doc.title}
-                          </button>
-                          <p className="text-[11px] text-neutral-500 mt-0.5 truncate">
-                            Owner: {doc.ownerName || 'Unassigned'} · {doc.ownerTeam || doc.department} ·{' '}
-                            {doc.reviewFrequency || 'quarterly'}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-3 shrink-0">
-                          <div className="text-right">
-                            <span
-                              className={`text-[11px] font-medium ${
-                                doc.isOutdated
-                                  ? 'text-red-700'
-                                  : !doc.ownerName
-                                    ? 'text-[#ea7a3c]'
-                                    : 'text-amber-700'
-                              }`}
-                            >
-                              {doc.isOutdated
-                                ? 'Overdue Review'
-                                : !doc.ownerName
-                                  ? 'Missing Owner'
-                                  : 'Due Within 21d'}
-                            </span>
-                            <p className="text-[11px] text-neutral-400 tabular-nums mt-0.5">
-                              {formatShortDate(doc.nextReviewDate)}
-                            </p>
-                          </div>
-                          {canApprove && !previewMode && (
-                            <button
-                              type="button"
-                              disabled={remindingDocId === doc.id}
-                              onClick={() => void handleRemindDocumentOwner(doc)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 ${
-                                remindedDocIds.has(doc.id)
-                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                  : 'border-black/15 bg-white hover:bg-neutral-50 text-neutral-700'
-                              }`}
-                            >
-                              <Send className="w-3 h-3" />
-                              <span>
-                                {remindingDocId === doc.id
-                                  ? 'Sending...'
-                                  : remindedDocIds.has(doc.id)
-                                    ? 'Reminded'
-                                    : 'Remind Owner'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  {overdueDocs.length === 0 &&
-                    nearingReviewDocs.length === 0 &&
-                    unownedDocs.length === 0 && (
-                      <div className="px-6 py-8 text-xs text-neutral-500 text-center">
-                        No overdue or unassigned reviews right now.
-                      </div>
-                    )}
-                </div>
-              </div>
-            </div>
-
-            {/* In-App & Email Notification Feed */}
-            <div className="lg:col-span-5 bg-white rounded-2xl border border-black/10 overflow-hidden">
-              <div className="px-6 py-4 border-b border-black/10 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Mail className="w-4 h-4 text-black shrink-0" />
-                  <h3 className="text-sm font-medium text-black">
-                    In-App &amp; Email Notification Log
-                  </h3>
-                </div>
-                <span className="text-xs text-neutral-500 tabular-nums shrink-0">
-                  {notifications.length} alerts
-                </span>
-              </div>
-              <div className="divide-y divide-black/10 max-h-[460px] overflow-y-auto">
-                {notifications.map((n) => (
-                  <div
-                    key={n.id}
-                    className={`px-5 py-3.5 text-xs space-y-1.5 ${
-                      n.isRead ? 'bg-white' : 'bg-[#fdf8f5]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-medium text-black leading-snug min-w-0 flex-1 break-words">
-                        {n.title}
-                      </span>
-                      <span className="font-mono-identia text-[10px] text-neutral-400 uppercase whitespace-nowrap shrink-0 mt-0.5">
-                        {n.channel === 'in_app_and_email'
-                          ? 'In-App + Email'
-                          : n.channel.replace(/_/g, ' ')}
-                      </span>
-                    </div>
-                    <p className="text-neutral-600 leading-relaxed">{n.message}</p>
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-neutral-400">
-                      <span className="tabular-nums">
-                        {formatDateTime(n.createdAt)} · Email: {n.emailStatus}
-                      </span>
-                      <div className="flex items-center gap-3 shrink-0">
-                        {n.documentId && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenDocument(n.documentId!, 'doc-details')}
-                            className="text-black hover:underline cursor-pointer"
-                          >
-                            Open asset
-                          </button>
-                        )}
-                        {!n.isRead && !previewMode && (
-                          <button
-                            type="button"
-                            onClick={() => handleMarkNotificationRead(n)}
-                            className="text-neutral-600 hover:text-black underline cursor-pointer"
-                          >
-                            Mark read
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-                {notifications.length === 0 && (
-                  <div className="px-6 py-8 text-xs text-neutral-500 text-center">
-                    No governance notifications recorded yet.
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
+      {/* TAB 2: FRESHNESS, VERIFICATION & QUARTERLY REVIEW CYCLE */}
+      {isFreshnessTab && (
+        <VerificationHub
+          embedded
+          user={user}
+          documents={documents}
+          notifications={notifications}
+          previewMode={previewMode}
+          onOpenDocument={onOpenDocument}
+          onDocumentUpdated={onDocumentUpdated}
+          onDocumentsBulkUpdated={onDocumentsBulkUpdated}
+          onNotificationsUpdated={onNotificationsUpdated}
+          onRequireSignIn={onRequireSignIn}
+          onShowToast={onShowToast}
+        />
       )}
 
       {/* TAB 4: COUNTRY LOCALIZATION & BRAND GOVERNANCE */}

@@ -370,35 +370,58 @@ export function parseDelimitedAnswer(
   confidence: 'verified' | 'partial' | 'insufficient';
   citedSourceIds: number[];
   followUpSuggestions: string[];
+  conflictDetected?: boolean;
+  conflictSummary?: string;
+  needsClarification?: boolean;
 } {
   const trimmed = rawText.trim();
   let answerPart = trimmed;
   let confidence: 'verified' | 'partial' | 'insufficient' = defaultConfidence;
   let followUpSuggestions: string[] = [];
   let metaCitedIds: number[] = [];
+  let conflictDetected: boolean | undefined;
+  let conflictSummary: string | undefined;
+  let needsClarification: boolean | undefined;
+
+  type ParsedMetaShape = {
+    confidence?: 'verified' | 'partial' | 'insufficient';
+    citedSourceIds?: number[];
+    followUpSuggestions?: string[];
+    conflictDetected?: boolean;
+    conflictSummary?: string;
+    needsClarification?: boolean;
+  };
+
+  const applyMeta = (meta: ParsedMetaShape) => {
+    if (meta.confidence === 'verified' || meta.confidence === 'partial' || meta.confidence === 'insufficient') {
+      confidence = meta.confidence;
+    }
+    if (Array.isArray(meta.citedSourceIds)) {
+      metaCitedIds = meta.citedSourceIds.map(Number).filter((n) => Number.isInteger(n));
+    }
+    if (Array.isArray(meta.followUpSuggestions)) {
+      followUpSuggestions = meta.followUpSuggestions
+        .map((s) => String(s || '').trim())
+        .filter(Boolean)
+        .slice(0, 3);
+    }
+    if (typeof meta.conflictDetected === 'boolean') {
+      conflictDetected = meta.conflictDetected;
+    }
+    if (typeof meta.conflictSummary === 'string' && meta.conflictSummary.trim()) {
+      conflictSummary = meta.conflictSummary.trim().slice(0, 320);
+    }
+    if (typeof meta.needsClarification === 'boolean') {
+      needsClarification = meta.needsClarification;
+    }
+  };
 
   const delimMatch = trimmed.match(META_DELIMITER_RE);
   if (delimMatch && delimMatch.index !== undefined) {
     answerPart = trimmed.slice(0, delimMatch.index).trim();
     const metaRaw = (delimMatch[1] || '').trim();
     try {
-      const meta = parseJsonResponse<{
-        confidence?: 'verified' | 'partial' | 'insufficient';
-        citedSourceIds?: number[];
-        followUpSuggestions?: string[];
-      }>(metaRaw);
-      if (meta.confidence === 'verified' || meta.confidence === 'partial' || meta.confidence === 'insufficient') {
-        confidence = meta.confidence;
-      }
-      if (Array.isArray(meta.citedSourceIds)) {
-        metaCitedIds = meta.citedSourceIds.map(Number).filter((n) => Number.isInteger(n));
-      }
-      if (Array.isArray(meta.followUpSuggestions)) {
-        followUpSuggestions = meta.followUpSuggestions
-          .map((s) => String(s || '').trim())
-          .filter(Boolean)
-          .slice(0, 3);
-      }
+      applyMeta(parseJsonResponse<ParsedMetaShape>(metaRaw));
     } catch {
       // Fall back to regex extraction below
     }
@@ -409,23 +432,7 @@ export function parseDelimitedAnswer(
     if (trailingJsonMatch && trailingJsonMatch.index !== undefined) {
       answerPart = answerPart.slice(0, trailingJsonMatch.index).trim();
       try {
-        const meta = parseJsonResponse<{
-          confidence?: 'verified' | 'partial' | 'insufficient';
-          citedSourceIds?: number[];
-          followUpSuggestions?: string[];
-        }>(trailingJsonMatch[1]);
-        if (meta.confidence === 'verified' || meta.confidence === 'partial' || meta.confidence === 'insufficient') {
-          confidence = meta.confidence;
-        }
-        if (Array.isArray(meta.citedSourceIds)) {
-          metaCitedIds = meta.citedSourceIds.map(Number).filter((n) => Number.isInteger(n));
-        }
-        if (Array.isArray(meta.followUpSuggestions)) {
-          followUpSuggestions = meta.followUpSuggestions
-            .map((s) => String(s || '').trim())
-            .filter(Boolean)
-            .slice(0, 3);
-        }
+        applyMeta(parseJsonResponse<ParsedMetaShape>(trailingJsonMatch[1]));
       } catch {
         // ignore
       }
@@ -451,6 +458,9 @@ export function parseDelimitedAnswer(
     confidence,
     citedSourceIds: combinedCited,
     followUpSuggestions,
+    conflictDetected,
+    conflictSummary,
+    needsClarification,
   };
 }
 
@@ -914,10 +924,16 @@ export interface GroundedAnswerParams {
     ownerName: string;
     content: string;
     summary: string;
+    country?: string;
+    currentVersion?: number;
+    updatedAt?: string | Date;
+    graphConnectionNote?: string;
   }>;
   mode: 'qa' | 'summarize' | 'compare' | 'draft';
   knowledgeScope?: 'company' | 'world';
   customInstructions?: string;
+  conflictNotes?: string[];
+  recencyNotes?: string[];
   attachedDataset?: {
     fileName: string;
     summaryText: string;
@@ -927,67 +943,82 @@ export interface GroundedAnswerParams {
 }
 
 function buildGroundedPrompt(params: GroundedAnswerParams) {
-  const perSourceCharLimit =
+  const baseLimit =
     params.sources.length === 1
       ? 6500
       : params.mode === 'summarize' || params.mode === 'compare'
-        ? 1600
-        : 1200;
+        ? 2500
+        : 2100;
 
   const sourceBlock = params.sources
     .map((s) => {
       const rawBody = (s.content || s.summary || '').trim();
+      const effectiveLimit =
+        params.sources.length > 1 && rawBody.length > 15000 ? Math.max(baseLimit, 4000) : baseLimit;
       let focusedContent: string;
       if (params.sources.length === 1) {
-        if (rawBody.length <= perSourceCharLimit) {
+        if (rawBody.length <= effectiveLimit) {
           focusedContent = rawBody;
         } else {
-          // Include compact opening overview + query-matched slide/page excerpts so both Slide 1 & Slide 24 are reachable fast
           const overview = condenseWholeDocumentForSummary(rawBody, 1400);
           const relevant = extractRelevantExcerpt(rawBody, params.question, 5000);
           focusedContent = `Document Overview:\n${overview}\n\nMost Relevant Sections:\n${relevant}`;
         }
       } else {
-        focusedContent = extractRelevantExcerpt(rawBody, params.question, perSourceCharLimit);
+        focusedContent = extractRelevantExcerpt(rawBody, params.question, effectiveLimit);
       }
-      return `[SOURCE #${s.id}] Title: ${s.title} | App: ${s.sourceApp} | Status: ${s.status} | Dept: ${s.department} | Owner: ${s.ownerName}\nContent:\n${focusedContent}`;
+      const updatedLabel = s.updatedAt
+        ? new Date(s.updatedAt).toISOString().slice(0, 10)
+        : 'n/a';
+      const versionLabel = `v${s.currentVersion ?? 1}`;
+      const countryLabel = s.country || 'Global';
+      const graphLine = s.graphConnectionNote ? `\nKnowledge Graph Link: ${s.graphConnectionNote}` : '';
+      return `[SOURCE #${s.id}] Title: ${s.title} | Repo: ${s.sourceApp} | Status: ${s.status} | Version: ${versionLabel} | Country: ${countryLabel} | Dept: ${s.department} | Owner: ${s.ownerName} | Updated: ${updatedLabel}${graphLine}\nContent:\n${focusedContent}`;
     })
     .join('\n\n---\n\n');
 
   const historyBlock = params.history
-    .slice(-8)
-    .map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${h.content.slice(0, 600)}`)
+    .slice(-10)
+    .map((h) => `${h.role === 'user' ? 'Colleague' : 'Assistant'}: ${h.content.slice(0, 700)}`)
     .join('\n');
 
   const modeInstruction: Record<typeof params.mode, string> = {
-    qa: 'Answer concisely and accurately. Cite internal company sources inline as [SOURCE #ID] wherever applicable. Use clean Markdown (short paragraphs, crisp bullets, or a compact table if comparing metrics).',
-    summarize: 'Produce a crisp structured summary highlighting key facts, decisions, owners, and open actions from the sources using clean Markdown bullets. Cite sources inline as [SOURCE #ID].',
-    compare: 'Compare the relevant enterprise sources side by side using a clean Markdown table, calling out alignments, differences, and governance status. Cite sources inline as [SOURCE #ID].',
-    draft: 'Draft a clear, ready-to-send internal enterprise communication or memo strictly grounded in the company policies from the sources. Cite sources inline as [SOURCE #ID].',
+    qa: 'Write like a knowledgeable, helpful colleague: clear natural language first, supported by scannable bullets or a compact comparison table where helpful. Cite verified facts inline with [SOURCE #ID].',
+    summarize: 'Produce a crisp, readable executive synthesis highlighting key facts, decisions, owners, and cross-repository context with inline [SOURCE #ID] citations.',
+    compare: 'Compare the enterprise sources side by side using a crisp Markdown table plus plain-language takeaways, calling out alignments, version/regional differences, and governance status with [SOURCE #ID].',
+    draft: 'Draft a polished, ready-to-send internal enterprise message or memo strictly grounded in company sources. Cite supporting policies or decks inline with [SOURCE #ID].',
   };
 
   const scopeRule =
     params.knowledgeScope === 'world'
-      ? 'SCOPE: Company + World Knowledge. Prioritize internal company sources [SOURCE #ID] first, and supplement with reliable general industry/cloud knowledge where internal records do not cover external topics, clearly labeling external context.'
-      : 'SCOPE: Company Knowledge Only. Use ONLY the verified enterprise sources and attached user files below. If the provided company sources do not genuinely answer the user request (even if they share a tangential keyword), say plainly: "I couldn\'t find a company source that answers this." followed by a brief note on what was missing, set confidence to "insufficient", and return citedSourceIds: []. NEVER extrapolate or bluff from loosely related documents.';
+      ? 'SCOPE: Company + World Knowledge. Prioritize internal company sources [SOURCE #ID] first, and supplement with reliable general industry/cloud knowledge only where internal records do not cover external topics, clearly labeling the external context separately.'
+      : 'SCOPE: Company Knowledge Only. Rely ONLY on the verified enterprise sources and attached files below. If the sources do not genuinely answer the user request (even if they share a tangential word), clearly state: "I couldn\'t find a verified company source that answers this." along with what was checked, set confidence to "insufficient", and return citedSourceIds: []. NEVER guess or extrapolate unsupported company policies or metrics.';
+
+  const conflictBlock =
+    params.conflictNotes?.length || params.recencyNotes?.length
+      ? `\nVERSION & CONFLICT CHECKS DETECTED:\n${[
+          ...(params.conflictNotes ?? []).map((n) => `- CONFLICT: ${n}`),
+          ...(params.recencyNotes ?? []).map((n) => `- VERSION/SCOPE: ${n}`),
+        ].join('\n')}\n`
+      : '';
 
   const datasetBlock = params.attachedDataset
     ? `\nATTACHED FILE FOR ANALYSIS (${params.attachedDataset.fileName}):\n${params.attachedDataset.summaryText}\n\nData Sample:\n${params.attachedDataset.tableMarkdown}\n`
     : '';
 
-  const systemInstruction = `You are the 1CH ATLAS AI Knowledge Assistant.
+  const systemInstruction = `You are the 1CH ATLAS AI Knowledge Assistant — a trusted, conversational enterprise colleague helping teams across 1CloudHub explore company knowledge.
 ${params.customInstructions ? `CUSTOM APP INSTRUCTIONS:\n${params.customInstructions}\n` : ''}
-CRITICAL GROUNDING RULES:
-1. Distinguish clearly between Verified Company Source Information and Missing or External Information.
-2. NEVER invent internal policies, internal dates, owners, or unpublished company numbers.
-3. ${scopeRule}
-4. CONVERSATION CONTINUITY: When recent conversation history is present, interpret the user's latest message as a direct follow-up to the ongoing thread (resolve references such as "what about for the EU region?", "that policy", "it", or "they" using the prior turns).
-5. ${modeInstruction[params.mode]}
-6. Keep your response focused, well-structured, and scannable (avoid unnecessary fluff).
+CORE RESPONSE & GROUNDING PRINCIPLES:
+1. NATURAL CONVERSATIONAL FLOW: Speak in warm, clear, natural English — never robotic boilerplate. Remember prior turns in the conversation, resolve follow-ups/pronouns ("what about Singapore?", "the Five Star one", "compare those two"), and offer logical next steps for deeper exploration.
+2. VERIFIED EVIDENCE vs. SYNTHESIS: Cite every factual claim from company records inline as [SOURCE #ID]. If you synthesize across multiple repositories (e.g., connecting a Confluence spec, Slack discussion, and Knowledge Library deck) or draw an analytical interpretation, clearly distinguish verified facts from AI synthesis (e.g., add a brief **"Synthesis / Takeaway"** or label inferred connections clearly).
+3. RECENCY & CONFLICT TRANSPARENCY: Always prioritize Official Published / Approved and newer versions while keeping helpful historical context. If multiple sources disagree on numbers, SLAs, dates, or status (or if a draft differs from a published policy), explicitly highlight the difference and cite both [SOURCE #ID] tags rather than silently picking one!
+4. CLARIFICATION WHEN GENUINELY AMBIGUOUS: If the question matches broad topics across multiple clients/regions and needs narrowing, give a quick useful overview of what exists first and ask 1 concise clarifying question to help drill down.
+5. ${scopeRule}
+6. ${modeInstruction[params.mode]}
 7. At the very end of your response, output a single line containing ONLY "${META_DELIMITER}" followed by a compact JSON object on the next line:
-{"confidence":"verified"|"partial"|"insufficient","citedSourceIds":[<integer source IDs used>],"followUpSuggestions":["short follow-up 1","short follow-up 2"]}`;
+{"confidence":"verified"|"partial"|"insufficient","citedSourceIds":[<integer source IDs used>],"conflictDetected":false,"conflictSummary":"","followUpSuggestions":["natural follow-up 1","natural follow-up 2"]}`;
 
-  const prompt = `${historyBlock ? `Recent conversation:\n${historyBlock}\n\n` : ''}${datasetBlock}Available verified enterprise sources:
+  const prompt = `${historyBlock ? `Recent conversation:\n${historyBlock}\n\n` : ''}${datasetBlock}${conflictBlock}Available authorized enterprise sources (across connected repositories):
 ${sourceBlock || 'NO ACCESSIBLE SOURCES FOUND.'}
 
 User request: ${params.question}`;
@@ -1009,6 +1040,9 @@ export async function generateGroundedAnswer(params: GroundedAnswerParams): Prom
   confidence: 'verified' | 'partial' | 'insufficient';
   citedSourceIds: number[];
   followUpSuggestions: string[];
+  conflictDetected?: boolean;
+  conflictSummary?: string;
+  needsClarification?: boolean;
   timings: AiGenerationTimings;
 }> {
   const ai = getAiClient();
@@ -1044,6 +1078,9 @@ export async function streamGroundedAnswer(
   confidence: 'verified' | 'partial' | 'insufficient';
   citedSourceIds: number[];
   followUpSuggestions: string[];
+  conflictDetected?: boolean;
+  conflictSummary?: string;
+  needsClarification?: boolean;
   timings: AiGenerationTimings;
 }> {
   const ai = getAiClient();
@@ -1067,6 +1104,107 @@ export async function streamGroundedAnswer(
   );
   return {
     ...parsed,
+    timings: {
+      model: streamed.model,
+      ttftMs: streamed.ttftMs,
+      generationMs: streamed.generationMs,
+      contextChars: built.contextChars,
+    },
+  };
+}
+
+export interface ConversationalReplyParams {
+  question: string;
+  turnKind: 'greeting_or_chitchat' | 'clarification_needed';
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  userName: string;
+  accessibleRepos: string[];
+  sampleTopics: string[];
+  clarifyingQuestions: string[];
+  abortSignal?: AbortSignal;
+}
+
+function buildConversationalPrompt(params: ConversationalReplyParams) {
+  const historyBlock = params.history
+    .slice(-8)
+    .map((h) => `${h.role === 'user' ? 'Colleague' : 'Assistant'}: ${h.content.slice(0, 500)}`)
+    .join('\n');
+
+  const systemInstruction = `You are the 1CH ATLAS AI Knowledge Assistant, conversing warmly and naturally with ${params.userName || 'a colleague'} at 1CloudHub.
+TURN TYPE: ${params.turnKind === 'greeting_or_chitchat' ? 'Conversational greeting, acknowledgement, or capability inquiry' : 'Underspecified request needing quick clarification'}.
+
+INSTRUCTIONS:
+1. Respond like a sharp, approachable human colleague in 2-4 natural sentences (concise, warm, never robotic).
+2. ${
+    params.turnKind === 'greeting_or_chitchat'
+      ? 'Acknowledge naturally and mention 2-3 real areas you can help explore across their authorized repositories right now.'
+      : `Politely ask 1-2 crisp clarifying questions (${params.clarifyingQuestions.join(' / ')}) so you can retrieve the exact right sources across their repositories.`
+  }
+3. Do NOT fabricate document titles, policies, metrics, or [SOURCE #ID] tags. Only reference the real repository names and topic areas provided below.
+4. End with "${META_DELIMITER}" on its own line followed by JSON:
+{"confidence":"verified","citedSourceIds":[],"needsClarification":${params.turnKind === 'clarification_needed'},"followUpSuggestions":["concrete question 1","concrete question 2"]}`;
+
+  const prompt = `${historyBlock ? `Recent conversation:\n${historyBlock}\n\n` : ''}User's connected repositories: ${params.accessibleRepos.join(', ') || 'Knowledge Library'}
+Available indexed topics: ${params.sampleTopics.join(', ') || 'Case studies, Cloud Architecture, Governance Policies'}
+User message: ${params.question}`;
+
+  return { systemInstruction, prompt, contextChars: prompt.length };
+}
+
+export async function generateConversationalReply(params: ConversationalReplyParams): Promise<{
+  answer: string;
+  confidence: 'verified' | 'partial' | 'insufficient';
+  citedSourceIds: number[];
+  followUpSuggestions: string[];
+  needsClarification?: boolean;
+  timings: AiGenerationTimings;
+}> {
+  const ai = getAiClient();
+  const built = buildConversationalPrompt(params);
+  const { interaction, model, generationMs } = await createInteractionWithFallback(ai, {
+    input: built.prompt,
+    system_instruction: built.systemInstruction,
+    timeoutMs: 8000,
+  });
+  const parsed = parseDelimitedAnswer(extractInteractionText(interaction), new Set(), 'verified');
+  return {
+    ...parsed,
+    confidence: 'verified',
+    citedSourceIds: [],
+    needsClarification: params.turnKind === 'clarification_needed',
+    timings: { model, ttftMs: generationMs, generationMs, contextChars: built.contextChars },
+  };
+}
+
+export async function streamConversationalReply(
+  params: ConversationalReplyParams,
+  onDelta: (delta: string) => void,
+): Promise<{
+  answer: string;
+  confidence: 'verified' | 'partial' | 'insufficient';
+  citedSourceIds: number[];
+  followUpSuggestions: string[];
+  needsClarification?: boolean;
+  timings: AiGenerationTimings;
+}> {
+  const ai = getAiClient();
+  const built = buildConversationalPrompt(params);
+  const splitter = new MetaStreamSplitter();
+  const streamed = await streamInteractionWithFallback(ai, {
+    input: built.prompt,
+    system_instruction: built.systemInstruction,
+    ttftTimeoutMs: 8000,
+    totalTimeoutMs: 25000,
+    abortSignal: params.abortSignal,
+    onRawDelta: (chunk) => splitter.push(chunk, onDelta),
+  });
+  splitter.finish(onDelta);
+  const parsed = parseDelimitedAnswer(streamed.fullText, new Set(), 'verified');
+  return {
+    ...parsed,
+    confidence: 'verified',
+    citedSourceIds: [],
+    needsClarification: params.turnKind === 'clarification_needed',
     timings: {
       model: streamed.model,
       ttftMs: streamed.ttftMs,

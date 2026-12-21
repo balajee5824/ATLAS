@@ -125,21 +125,101 @@ export function tokenize(text: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
+const TOKEN_STEM_IRREGULAR: Record<string, string> = {
+  studies: 'study',
+  stories: 'story',
+  policies: 'policy',
+  summaries: 'summary',
+  companies: 'company',
+  industries: 'industry',
+  countries: 'country',
+  strategies: 'strategy',
+  categories: 'category',
+  technologies: 'technology',
+  entries: 'entry',
+};
+
+export function stemToken(token: string): string {
+  const t = token.trim().toLowerCase();
+  if (TOKEN_STEM_IRREGULAR[t]) return TOKEN_STEM_IRREGULAR[t];
+  if (t.length > 4 && t.endsWith('ies')) return `${t.slice(0, -3)}y`;
+  if (t.length > 4 && (t.endsWith('ses') || t.endsWith('ches') || t.endsWith('shes'))) {
+    return t.slice(0, -2);
+  }
+  if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) return t.slice(0, -1);
+  return t;
+}
+
+const DOMAIN_SYNONYM_MAP: Record<string, string[]> = {
+  financial: ['financial', 'finance', 'bank', 'banking', 'fintech', 'insurance', 'insurtech', 'payment', 'payments', 'nbfc', 'loan', 'credit', 'bfsi'],
+  finance: ['finance', 'financial', 'bank', 'banking', 'fintech', 'insurance', 'insurtech', 'payment', 'payments', 'nbfc', 'loan', 'credit', 'bfsi'],
+  bfsi: ['bfsi', 'banking', 'bank', 'financial', 'finance', 'fintech', 'insurance', 'insurtech', 'nbfc'],
+  fintech: ['fintech', 'financial', 'finance', 'bank', 'banking', 'payment', 'payments', 'credit', 'nbfc'],
+  bank: ['bank', 'banking', 'financial', 'finance', 'fintech', 'payment', 'payments', 'nbfc', 'bfsi'],
+  banking: ['banking', 'bank', 'financial', 'finance', 'fintech', 'payment', 'payments', 'nbfc', 'bfsi'],
+  insurance: ['insurance', 'insurer', 'insurtech', 'policyholder', 'financial', 'bfsi'],
+  insurer: ['insurer', 'insurance', 'insurtech', 'policyholder', 'financial', 'bfsi'],
+  insurtech: ['insurtech', 'insurance', 'insurer', 'financial', 'bfsi'],
+  study: ['study', 'studies', 'case study', 'case studies', 'case_study', 'success story', 'success stories', 'customer story'],
+  story: ['story', 'stories', 'success story', 'success stories', 'case study', 'case studies', 'case_study', 'customer story'],
+  healthcare: ['healthcare', 'hospital', 'clinical', 'pharma', 'health', 'life-science'],
+  medical: ['medical', 'healthcare', 'hospital', 'clinical', 'pharma'],
+  retail: ['retail', 'omnichannel', 'ecommerce', 'e-commerce', 'f&b', 'consumer', 'qsr'],
+  logistics: ['logistics', 'transport', 'aviation', 'shipping', 'supply chain', 'fleet'],
+  transport: ['transport', 'logistics', 'aviation', 'shipping', 'fleet'],
+};
+
+function getTokenSynonyms(token: string): string[] {
+  const stemmed = stemToken(token);
+  const direct = DOMAIN_SYNONYM_MAP[token] || DOMAIN_SYNONYM_MAP[stemmed] || [];
+  const variants = new Set<string>([token, stemmed, ...direct]);
+  return Array.from(variants).filter((v) => v.length >= 2);
+}
+
+const CASE_STUDY_QUERY_PATTERN =
+  /\b(case\s*stud(?:y|ies)|success\s*stor(?:y|ies)|customer\s*stor(?:y|ies)|client\s*stor(?:y|ies))\b/i;
+
+const FINANCIAL_DOMAIN_PATTERN =
+  /\b(financ(?:e|ial)|bfsi|fintech|bank(?:ing|s)?|insur(?:ance|er|tech)|payment(?:s)?|nbfc|loan(?:s)?|credit)\b/i;
+
+const PLACEHOLDER_TITLE_PATTERN = /(\[sample\]|\bplaceholder\b|\bawaiting real upload\b)/i;
+const INTERNAL_OPS_META_PATTERN =
+  /\b(management review|content governance|validation tracker|old website info|costing matrix|governance sop|prioritization costing)\b/i;
+
+export function matchesQueryDomainScope(
+  query: string,
+  doc: Pick<SearchableDocument, 'title' | 'summary' | 'content' | 'tags' | 'industry'>,
+): boolean {
+  if (PLACEHOLDER_TITLE_PATTERN.test(doc.title)) return false;
+  const asksForCaseStudies = CASE_STUDY_QUERY_PATTERN.test(query);
+  if (asksForCaseStudies && INTERNAL_OPS_META_PATTERN.test(doc.title)) return false;
+  const asksForFinancial = FINANCIAL_DOMAIN_PATTERN.test(query);
+  if (asksForCaseStudies && asksForFinancial) {
+    const hay = `${doc.title} ${doc.summary} ${doc.industry} ${(doc.tags ?? []).join(' ')} ${doc.content.slice(0, 1500)}`.toLowerCase();
+    return FINANCIAL_DOMAIN_PATTERN.test(hay);
+  }
+  return true;
+}
+
 export function computeLexicalScore(
   query: string,
   doc: Pick<
     SearchableDocument,
     'title' | 'summary' | 'content' | 'tags' | 'department' | 'sourceApp' | 'subcategory' | 'serviceLine' | 'industry' | 'country' | 'dealStage'
-  >,
+  > &
+    Partial<Pick<SearchableDocument, 'docType' | 'fileName' | 'status'>>,
 ): number {
-  const qTokens = tokenize(query);
+  const meaningfulTokens = extractMeaningfulTokens(query);
+  const qTokens = meaningfulTokens.length > 0 ? meaningfulTokens : tokenize(query);
   if (!qTokens.length) return 0;
 
   const titleLower = doc.title.toLowerCase();
   const summaryLower = doc.summary.toLowerCase();
   const contentLower = doc.content.toLowerCase();
-  const metaLower = `${doc.subcategory ?? ''} ${doc.serviceLine ?? ''} ${doc.industry} ${doc.country} ${doc.dealStage ?? ''}`.toLowerCase();
+  const docTypeLabel = (doc.docType ?? '').replace(/_/g, ' ');
+  const metaLower = `${doc.docType ?? ''} ${docTypeLabel} ${doc.fileName ?? ''} ${doc.subcategory ?? ''} ${doc.serviceLine ?? ''} ${doc.industry} ${doc.country} ${doc.dealStage ?? ''}`.toLowerCase();
   const tagsLower = (doc.tags ?? []).join(' ').toLowerCase();
+  const bodyHaystackLower = `${titleLower} ${docTypeLabel} ${tagsLower} ${summaryLower} ${contentLower}`;
 
   let score = 0;
   const fullQuery = query.trim().toLowerCase();
@@ -152,32 +232,80 @@ export function computeLexicalScore(
 
   let matchedTokens = 0;
   for (const token of qTokens) {
+    const stemmed = stemToken(token);
     let hit = false;
-    if (titleLower.includes(token)) {
+    const primaryMatch = (text: string) =>
+      text.includes(token) || (stemmed !== token && text.includes(stemmed));
+
+    if (primaryMatch(titleLower)) {
       score += 3.0;
       hit = true;
     }
-    if (metaLower.includes(token)) {
+    if (primaryMatch(metaLower)) {
       score += 2.4;
       hit = true;
     }
-    if (tagsLower.includes(token)) {
+    if (primaryMatch(tagsLower)) {
       score += 2.2;
       hit = true;
     }
-    if (summaryLower.includes(token)) {
+    if (primaryMatch(summaryLower)) {
       score += 1.6;
       hit = true;
     }
-    if (contentLower.includes(token)) {
+    if (primaryMatch(contentLower)) {
       score += 1.0;
       hit = true;
     }
+
+    if (!hit) {
+      const synonyms = getTokenSynonyms(token).filter((s) => s !== token && s !== stemmed);
+      let synScore = 0;
+      for (const syn of synonyms) {
+        if (titleLower.includes(syn)) synScore = Math.max(synScore, 1.9);
+        else if (tagsLower.includes(syn)) synScore = Math.max(synScore, 1.4);
+        else if (summaryLower.includes(syn)) synScore = Math.max(synScore, 1.2);
+        else if (contentLower.includes(syn)) synScore = Math.max(synScore, 0.9);
+      }
+      if (synScore > 0) {
+        score += synScore;
+        hit = true;
+      }
+    }
+
     if (hit) matchedTokens += 1;
   }
 
   const coverageRatio = matchedTokens / qTokens.length;
-  return Number((score * (0.4 + 0.6 * coverageRatio)).toFixed(3));
+  let weighted = score * (0.4 + 0.6 * coverageRatio);
+
+  const isPlaceholder = PLACEHOLDER_TITLE_PATTERN.test(doc.title);
+  if (isPlaceholder) {
+    weighted -= 8.0;
+  }
+
+  const asksForCaseStudies = CASE_STUDY_QUERY_PATTERN.test(query);
+  if (asksForCaseStudies) {
+    const isCaseStudyAsset =
+      doc.docType === 'case_study' ||
+      /\b(case\s*stud(?:y|ies)|success\s*stor(?:y|ies))\b/i.test(doc.title);
+    const isInternalOpsMeta = INTERNAL_OPS_META_PATTERN.test(doc.title);
+    if (isCaseStudyAsset && !isPlaceholder && !isInternalOpsMeta) {
+      weighted += 3.5;
+    }
+    if (isInternalOpsMeta) {
+      weighted -= 5.5;
+    }
+    if (FINANCIAL_DOMAIN_PATTERN.test(query)) {
+      if (FINANCIAL_DOMAIN_PATTERN.test(bodyHaystackLower)) {
+        weighted += 3.2;
+      } else {
+        weighted -= 4.0;
+      }
+    }
+  }
+
+  return Number(Math.max(0, weighted).toFixed(3));
 }
 
 export function extractHighlightSnippet(content: string, query: string, maxLen = 220): string {
@@ -219,17 +347,37 @@ export function extractRelevantExcerpt(
   const trimmed = (content || '').trim();
   if (!trimmed || trimmed.length <= maxChars) return trimmed;
 
-  const qTokens = Array.from(new Set(tokenize(query))).filter((t) => t.length >= 3);
+  const qTokens = extractMeaningfulTokens(query).filter((t) => t.length >= 2);
   if (qTokens.length === 0) {
     return `${trimmed.slice(0, maxChars)}\n...`;
   }
 
-  // Split into paragraph/section blocks while keeping reasonable chunk sizes
-  const rawBlocks = trimmed.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const expandedTerms = new Set<string>();
+  for (const t of qTokens) {
+    for (const v of getTokenSynonyms(t)) expandedTerms.add(v);
+  }
+  const primaryTerms = new Set<string>();
+  for (const t of qTokens) {
+    primaryTerms.add(t);
+    primaryTerms.add(stemToken(t));
+  }
+
+  // Split multi-slide / multi-page documents on structural markers first so each slide or page
+  // is scored independently rather than getting cut off at Slide 1–2.
+  const sectionPattern = /(?=\[(?:Slide|Page|Sheet)\s+\d+[^\]]*\])/i;
+  const slideBlocks = sectionPattern.test(trimmed)
+    ? trimmed.split(sectionPattern).map((b) => b.trim()).filter(Boolean)
+    : [];
+
+  const rawBlocks =
+    slideBlocks.length > 1
+      ? slideBlocks
+      : trimmed.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+
   if (rawBlocks.length <= 1) {
     const lower = trimmed.toLowerCase();
     let bestPos = -1;
-    for (const token of qTokens) {
+    for (const token of Array.from(expandedTerms)) {
       const idx = lower.indexOf(token);
       if (idx !== -1 && (bestPos === -1 || idx < bestPos)) bestPos = idx;
     }
@@ -243,23 +391,33 @@ export function extractRelevantExcerpt(
 
   const scored = rawBlocks.map((block, index) => {
     const lower = block.toLowerCase();
-    let hits = 0;
-    for (const tok of qTokens) {
-      if (lower.includes(tok)) hits += 1;
+    let primaryHits = 0;
+    for (const tok of primaryTerms) {
+      if (lower.includes(tok)) primaryHits += 1;
     }
-    // Slight lead boost so document title/overview stays available
-    const score = hits * 3 + (index === 0 ? 1.5 : 0);
+    let synonymHits = 0;
+    for (const syn of expandedTerms) {
+      if (!primaryTerms.has(syn) && lower.includes(syn)) synonymHits += 1;
+    }
+    // Slight lead boost only when block 0 has relevant terms or as a tiebreaker
+    const score = primaryHits * 4 + synonymHits * 2 + (index === 0 ? 0.5 : 0);
     return { index, block, score };
   });
 
-  // Always include top-scoring blocks up to maxChars, then restore document order
+  // Include top-scoring whole blocks that fit within maxChars, then restore document order
   const selectedIndices = new Set<number>();
   let usedChars = 0;
   for (const item of [...scored].sort((a, b) => b.score - a.score || a.index - b.index)) {
-    const chunk = item.block.length > maxChars ? item.block.slice(0, maxChars) : item.block;
-    if (usedChars + chunk.length + 2 > maxChars && selectedIndices.size > 0) continue;
+    const addition = item.block.length + (selectedIndices.size > 0 ? 2 : 0);
+    if (usedChars + addition > maxChars) {
+      if (selectedIndices.size === 0) {
+        selectedIndices.add(item.index);
+        break;
+      }
+      continue;
+    }
     selectedIndices.add(item.index);
-    usedChars += chunk.length + 2;
+    usedChars += addition;
     if (usedChars >= maxChars) break;
   }
 
@@ -437,15 +595,15 @@ export function rankSearchResults<T extends SearchableDocument>(
 }
 
 const RETRIEVAL_STOP_WORDS = new Set([
-  'a', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'but', 'by',
-  'can', 'could', 'did', 'do', 'does', 'for', 'from', 'get', 'give', 'had', 'has',
+  'a', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'bring', 'bringing', 'but', 'by',
+  'can', 'could', 'did', 'do', 'does', 'find', 'for', 'from', 'get', 'give', 'had', 'has',
   'have', 'he', 'her', 'here', 'him', 'his', 'how', 'if', 'in', 'into', 'is', 'it',
-  'its', 'just', 'like', 'me', 'more', 'my', 'no', 'not', 'of', 'on', 'or', 'our',
-  'out', 'please', 'really', 'she', 'should', 'so', 'some', 'tell', 'than', 'that',
+  'its', 'just', 'like', 'list', 'me', 'more', 'my', 'need', 'no', 'not', 'of', 'on', 'or', 'our',
+  'out', 'please', 'pls', 'provide', 'pull', 'really', 'send', 'share', 'she', 'should', 'show', 'so', 'some', 'tell', 'than', 'that',
   'the', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'to',
-  'up', 'us', 'very', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who',
+  'up', 'us', 'very', 'want', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who',
   'why', 'will', 'with', 'would', 'you', 'your', 'about', 'also', 'explain', 'company',
-  'source', 'sources', 'document', 'documents', 'file', 'files', 'info', 'information',
+  'source', 'sources', 'document', 'documents', 'file', 'files', 'info', 'information', 'repo', 'repository',
 ]);
 
 export const NO_ANSWER_COMPANY_SOURCE_MESSAGE =
@@ -531,6 +689,7 @@ export function evaluateRetrievalRelevance<
     SearchableDocument,
     'title' | 'summary' | 'content' | 'tags' | 'department' | 'country' | 'industry' | 'subcategory' | 'serviceLine'
   > & {
+    docType?: string;
     score: number;
     lexicalScore?: number;
     semanticScore?: number;
@@ -557,6 +716,8 @@ export function evaluateRetrievalRelevance<
   }
 
   const meaningfulTokens = extractMeaningfulTokens(q);
+  const asksForCaseStudies = CASE_STUDY_QUERY_PATTERN.test(q);
+  const asksForFinancial = FINANCIAL_DOMAIN_PATTERN.test(q);
 
   const matchedSources = params.ranked.filter((doc) => {
     const lexical =
@@ -565,16 +726,39 @@ export function evaluateRetrievalRelevance<
         : Math.max(0, doc.score - (doc.status === 'published' ? 0.8 : 0));
     const semantic = typeof doc.semanticScore === 'number' ? doc.semanticScore : 0;
 
-    // High semantic similarity passes directly
+    if (PLACEHOLDER_TITLE_PATTERN.test(doc.title) && lexical < 5) {
+      return false;
+    }
+
+    const docTypeLabel = (doc.docType ?? '').replace(/_/g, ' ');
+    const haystack = `${doc.title} ${doc.docType ?? ''} ${docTypeLabel} ${doc.summary} ${doc.content} ${(doc.tags ?? []).join(' ')} ${doc.department} ${doc.country} ${doc.industry} ${doc.subcategory ?? ''} ${doc.serviceLine ?? ''}`.toLowerCase();
+    const contentHaystack = `${doc.title} ${docTypeLabel} ${(doc.tags ?? []).join(' ')} ${doc.summary} ${doc.content}`.toLowerCase();
+
+    // When requesting case studies, exclude internal ops/governance rollout decks unless explicitly asked for them
+    if (
+      asksForCaseStudies &&
+      INTERNAL_OPS_META_PATTERN.test(doc.title) &&
+      !/\b(management\s*review|content\s*governance|validation\s*tracker|costing)\b/i.test(q)
+    ) {
+      return false;
+    }
+
+    // When requesting financial case studies, filter out unrelated ops decks or mislabeled
+    // non-financial documents that only matched via default industry tag or embeddings.
+    if (asksForCaseStudies && asksForFinancial && !FINANCIAL_DOMAIN_PATTERN.test(contentHaystack)) {
+      return false;
+    }
+
+    // High semantic similarity passes directly (unless domain-filtered above)
     if (semantic >= minSemantic) return true;
 
-    // For lexical match, require BOTH minimum lexical score AND real meaningful token overlap
+    // For lexical match, require BOTH minimum lexical score AND real meaningful token/synonym overlap
     // (prevents purely stop-word overlap like "what is the" from passing!)
-    const haystack = `${doc.title} ${doc.summary} ${doc.content} ${(doc.tags ?? []).join(' ')} ${doc.department} ${doc.country} ${doc.industry} ${doc.subcategory ?? ''} ${doc.serviceLine ?? ''}`.toLowerCase();
     let meaningfulHits = 0;
     let strongTermHit = false;
     for (const tok of meaningfulTokens) {
-      if (haystack.includes(tok)) {
+      const variants = getTokenSynonyms(tok);
+      if (variants.some((v) => haystack.includes(v))) {
         meaningfulHits += 1;
         if (tok.length >= 3) strongTermHit = true;
       }
@@ -1213,6 +1397,37 @@ export function computeVerifiedUntilDate(
   return next.toISOString().slice(0, 10);
 }
 
+export function isPendingPublishWorkflowStatus(status?: string | null): boolean {
+  const s = String(status || '').trim().toLowerCase();
+  return s === 'draft' || s === 'in_review' || s === 'approved' || s === 'rejected' || s === 'archived';
+}
+
+export function getLiveVerificationTasksCount<
+  T extends {
+    verificationStatus?: string | null;
+    verificationRequestedBy?: string | null;
+    verificationReason?: string | null;
+    status?: string | null;
+    isOutdated?: boolean;
+    nextReviewDate?: string | null;
+  },
+>(docs: ReadonlyArray<T>): number {
+  const now = new Date();
+  return docs.filter((doc) => {
+    if (isPendingPublishWorkflowStatus(doc.status)) return false;
+    const vStatus = doc.verificationStatus || (doc.status === 'published' ? 'verified' : 'unverified');
+    const staleness = getReviewStalenessStatus(doc.nextReviewDate, now, 21, doc.status);
+    return Boolean(
+      vStatus === 'unverified' ||
+        (doc.verificationRequestedBy && doc.verificationRequestedBy.trim()) ||
+        (doc.verificationReason && doc.verificationReason.trim()) ||
+        doc.isOutdated ||
+        staleness.state === 'overdue' ||
+        staleness.state === 'due_soon',
+    );
+  }).length;
+}
+
 export function filterVerificationQueue<
   T extends {
     verificationStatus?: string | null;
@@ -1222,33 +1437,47 @@ export function filterVerificationQueue<
     ownerUid?: string | null;
     sourceApp?: string | null;
     status?: string | null;
+    isOutdated?: boolean;
+    nextReviewDate?: string | null;
     viewCount?: number;
   },
 >(
   docs: T[],
   options: {
-    tab: 'tasks' | 'your_content';
+    tab: 'tasks' | 'all_live' | 'your_content';
     statusFilter: 'all' | 'unverified' | 'verified' | 'deprecated';
     sourceFilter: string;
     userFullName?: string;
     userUid?: string;
   },
 ): T[] {
+  const now = new Date();
   return docs
     .filter((doc) => {
+      // Unpublished drafts/in_review/approved/rejected/archived belong in Publish Approvals, never Freshness/Verify
+      if (isPendingPublishWorkflowStatus(doc.status)) {
+        return false;
+      }
       const vStatus = doc.verificationStatus || (doc.status === 'published' ? 'verified' : 'unverified');
       if (options.sourceFilter && options.sourceFilter !== 'all' && doc.sourceApp !== options.sourceFilter) {
         return false;
       }
+      if (options.statusFilter !== 'all' && vStatus !== options.statusFilter) return false;
       if (options.tab === 'tasks') {
-        if (options.statusFilter !== 'all' && vStatus !== options.statusFilter) return false;
+        if (options.statusFilter !== 'all') return true;
+        const staleness = getReviewStalenessStatus(doc.nextReviewDate, now, 21, doc.status);
         return Boolean(
           vStatus === 'unverified' ||
             (doc.verificationRequestedBy && doc.verificationRequestedBy.trim()) ||
-            (doc.verificationReason && doc.verificationReason.trim()),
+            (doc.verificationReason && doc.verificationReason.trim()) ||
+            doc.isOutdated ||
+            staleness.state === 'overdue' ||
+            staleness.state === 'due_soon',
         );
       }
-      if (options.statusFilter !== 'all' && vStatus !== options.statusFilter) return false;
+      if (options.tab === 'all_live') {
+        return true;
+      }
       const matchesOwner =
         Boolean(options.userFullName && doc.ownerName?.toLowerCase() === options.userFullName.toLowerCase()) ||
         Boolean(options.userUid && doc.ownerUid === options.userUid);
@@ -1271,4 +1500,362 @@ export function filterCollectionsList<
     return `${c.name} ${c.description || ''} ${c.creatorName || ''}`.toLowerCase().includes(q);
   });
 }
+
+export type ConversationTurnKind =
+  | 'greeting_or_chitchat'
+  | 'clarification_needed'
+  | 'specific_query';
+
+export interface ConversationTurnClassification {
+  kind: ConversationTurnKind;
+  reason: string;
+  clarifyingQuestions: string[];
+}
+
+const GREETING_CHITCHAT_RE =
+  /^(?:(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|howdy|greetings)(?:\s+(?:there|team|assistant|atlas|bot))?[!.?,\s]*(?:(?:what\s+can\s+you\s+do|what\s+can\s+you\s+help(?:\s+me)?\s+(?:with|explore)(?:\s+today)?|how\s+can\s+you\s+help(?:\s+me)?(?:\s+today)?|help\s+me\s+get\s+started|how\s+are\s+you)[!.?,\s]*)?|(?:what\s+can\s+you\s+do|what\s+can\s+you\s+help(?:\s+me)?\s+(?:with|explore)(?:\s+today)?|how\s+can\s+you\s+help(?:\s+me)?(?:\s+today)?|help\s+me\s+get\s+started|how\s+are\s+you|thanks?(?:\s+you)?(?:\s+so\s+much|\s+a\s+lot)?|thx|cheers|appreciated|got\s+it|makes\s+sense|awesome|great|sounds\s+good|okay\s+thanks?|ok\s+thanks?|bye|goodbye)(?:\s+(?:there|team|assistant|atlas|bot))?[!.?,\s]*)$/i;
+
+const GENERIC_UNDERSPECIFIED_NOUNS = new Set([
+  'policy',
+  'policies',
+  'deck',
+  'decks',
+  'document',
+  'documents',
+  'doc',
+  'docs',
+  'file',
+  'files',
+  'details',
+  'detail',
+  'info',
+  'information',
+  'summary',
+  'status',
+  'update',
+  'updates',
+  'help',
+  'client',
+  'clients',
+  'case',
+  'metrics',
+  'numbers',
+  'data',
+  'report',
+  'reports',
+]);
+
+const DANGLING_REFERENTIAL_RE =
+  /^(?:tell\s+me\s+about|explain|check|summarize|compare|what\s+about|how\s+about|show\s+me|open|find)\s+(?:it|that|this|those|these|them|the\s+(?:file|doc|document|deck|policy|report))[?!.\s]*$/i;
+
+/**
+ * Classifies a user turn so greetings/thanks/vague requests feel genuinely
+ * conversational instead of hitting a rigid "no company source" dead-end,
+ * while ensuring all real questions flow cleanly to enterprise retrieval.
+ */
+export function classifyConversationTurn(
+  question: string,
+  priorMessages: Array<{ role: string; content: string }> = [],
+): ConversationTurnClassification {
+  const trimmed = question.trim();
+  if (!trimmed) {
+    return {
+      kind: 'clarification_needed',
+      reason: 'Empty prompt',
+      clarifyingQuestions: ['What topic, client, policy, or document would you like me to look into?'],
+    };
+  }
+
+  if (GREETING_CHITCHAT_RE.test(trimmed)) {
+    return {
+      kind: 'greeting_or_chitchat',
+      reason: 'Conversational greeting, acknowledgement, or capability prompt',
+      clarifyingQuestions: [],
+    };
+  }
+
+  const hasPriorTurns = priorMessages.some((m) => m.role === 'user' && m.content.trim().length > 0);
+  if (!hasPriorTurns && DANGLING_REFERENTIAL_RE.test(trimmed)) {
+    return {
+      kind: 'clarification_needed',
+      reason: 'Referential pronoun used with no prior conversation context',
+      clarifyingQuestions: [
+        'Which document, policy, client, or project are you referring to?',
+        'Would you like me to search across case studies, governance policies, or recent Slack/Drive updates?',
+      ],
+    };
+  }
+
+  const meaningful = extractMeaningfulTokens(trimmed);
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  if (
+    !hasPriorTurns &&
+    wordCount <= 3 &&
+    meaningful.length <= 1 &&
+    (meaningful.length === 0 || GENERIC_UNDERSPECIFIED_NOUNS.has(meaningful[0]))
+  ) {
+    const noun = meaningful[0] || 'topic';
+    return {
+      kind: 'clarification_needed',
+      reason: `Single generic term "${noun}" is too broad without scope`,
+      clarifyingQuestions: [
+        `Are you looking for a specific ${noun} by client, service line, region (e.g., Singapore, Indonesia, Global), or compliance area?`,
+        'Should I show the latest official published versions or also include in-review drafts?',
+      ],
+    };
+  }
+
+  return {
+    kind: 'specific_query',
+    reason: 'Specific enterprise or multi-turn query',
+    clarifyingQuestions: [],
+  };
+}
+
+/**
+ * Broadens retrieval across all accessible repositories when an initial strict pass
+ * yields insufficient coverage: tests individual sub-terms, domain synonyms, and
+ * metadata/entity matches while still requiring genuine term overlap so unrelated
+ * nonsense queries still cleanly abstain.
+ */
+export function broadenRetrievalSearch<T extends SearchableDocument>(params: {
+  docs: T[];
+  user: AccessSubject;
+  query: string;
+  filters?: SearchFilters;
+  queryEmbedding?: number[];
+  excludeIds?: Set<number>;
+  limit?: number;
+}): Array<T & { score: number; lexicalScore: number; semanticScore: number; snippet: string; matchedVia: string }> {
+  const { docs, user, query, filters = {}, queryEmbedding = [], excludeIds, limit = 5 } = params;
+  const meaningfulTokens = extractMeaningfulTokens(query);
+  if (meaningfulTokens.length === 0) return [];
+
+  const asksForCaseStudies = CASE_STUDY_QUERY_PATTERN.test(query);
+  const asksForFinancial = FINANCIAL_DOMAIN_PATTERN.test(query);
+
+  const candidates = new Map<
+    number,
+    T & { score: number; lexicalScore: number; semanticScore: number; snippet: string; matchedVia: string }
+  >();
+
+  // Run base hybrid ranking with all filters except overly narrow ones, then examine per-token sub-queries
+  const subQueries = meaningfulTokens.length > 1
+    ? [query, ...meaningfulTokens.filter((t) => t.length >= 3).slice(0, 5)]
+    : [query];
+
+  for (const subQ of subQueries) {
+    const isFull = subQ === query;
+    const subRanked = rankSearchResults(docs, user, subQ, filters, isFull ? queryEmbedding : []);
+    for (const item of subRanked) {
+      if (excludeIds?.has(item.id)) continue;
+      if (PLACEHOLDER_TITLE_PATTERN.test(item.title) && item.lexicalScore < 5) continue;
+      if (asksForCaseStudies && INTERNAL_OPS_META_PATTERN.test(item.title)) continue;
+      if (asksForCaseStudies && asksForFinancial) {
+        const hay = `${item.title} ${item.summary} ${item.content} ${(item.tags ?? []).join(' ')}`.toLowerCase();
+        if (!FINANCIAL_DOMAIN_PATTERN.test(hay)) continue;
+      }
+
+      // Require authentic token or synonym overlap in document body/metadata
+      const fullHaystack = `${item.title} ${item.summary} ${item.content} ${(item.tags ?? []).join(' ')} ${item.industry} ${item.serviceLine ?? ''} ${item.subcategory ?? ''} ${item.country}`.toLowerCase();
+      let tokenOverlap = 0;
+      const matchedLabels: string[] = [];
+      for (const tok of meaningfulTokens) {
+        const variants = getTokenSynonyms(tok);
+        if (variants.some((v) => fullHaystack.includes(v))) {
+          tokenOverlap += 1;
+          matchedLabels.push(tok);
+        }
+      }
+      if (tokenOverlap === 0 && item.semanticScore < 6.4) continue;
+      // For multi-word unrelated queries (3+ tokens), require either semantic similarity >= 6.4 or >= 2 meaningful hits or strong title hit
+      const titleLower = item.title.toLowerCase();
+      const titleHit = meaningfulTokens.some((tok) =>
+        getTokenSynonyms(tok).some((v) => titleLower.includes(v)),
+      );
+      if (
+        meaningfulTokens.length >= 3 &&
+        tokenOverlap < 2 &&
+        !titleHit &&
+        item.semanticScore < 6.4
+      ) {
+        continue;
+      }
+
+      const adjustedScore = Number(
+        ((isFull ? item.score : item.score * 0.72) + tokenOverlap * 0.9).toFixed(3),
+      );
+      const existing = candidates.get(item.id);
+      if (!existing || adjustedScore > existing.score) {
+        candidates.set(item.id, {
+          ...item,
+          score: adjustedScore,
+          matchedVia: matchedLabels.length > 0 ? `Broadened term match (${matchedLabels.join(', ')})` : 'Semantic match',
+        });
+      }
+    }
+  }
+
+  return Array.from(candidates.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
+export interface SourceConflictReport {
+  hasConflicts: boolean;
+  conflictNotes: string[];
+  recencyNotes: string[];
+  summaryText: string;
+}
+
+/**
+ * Inspects candidate sources for version differences, regional localizations vs
+ * global masters, or conflicting numeric figures/commitments so the assistant
+ * highlights differences transparently and prioritizes authoritative records.
+ */
+export function detectSourceConflictsAndVersions(
+  sources: Array<{
+    id: number;
+    title: string;
+    status: string;
+    country?: string;
+    sourceApp?: string;
+    currentVersion?: number;
+    isLocalized?: boolean;
+    masterAssetId?: number | null;
+    assetKey?: string;
+    updatedAt?: string | Date;
+    summary?: string;
+    content?: string;
+  }>,
+): SourceConflictReport {
+  if (sources.length < 2) {
+    return { hasConflicts: false, conflictNotes: [], recencyNotes: [], summaryText: '' };
+  }
+
+  const conflictNotes: string[] = [];
+  const recencyNotes: string[] = [];
+
+  // 1. Check authoritative status & version lineage across related sources
+  const byAssetKey = new Map<string, typeof sources>();
+  for (const s of sources) {
+    const normTitle = s.title
+      .toLowerCase()
+      .replace(/\b(v\d+|draft|final|sg|id|eu|apac|global|localized)\b/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    const key = (s.assetKey && s.assetKey.trim().toLowerCase()) || normTitle;
+    if (!key) continue;
+    const grp = byAssetKey.get(key) ?? [];
+    grp.push(s);
+    byAssetKey.set(key, grp);
+  }
+
+  for (const grp of byAssetKey.values()) {
+    if (grp.length < 2) continue;
+    const statuses = new Set(grp.map((g) => g.status));
+    const versions = new Set(grp.map((g) => g.currentVersion ?? 1));
+    const countries = new Set(grp.map((g) => (g.country || 'Global').trim()));
+
+    if (statuses.size > 1 || versions.size > 1) {
+      const sorted = [...grp].sort((a, b) => {
+        const rank = (st: string) =>
+          st === 'published' ? 4 : st === 'approved' ? 3 : st === 'in_review' ? 2 : 1;
+        return (
+          rank(b.status) - rank(a.status) ||
+          (b.currentVersion ?? 1) - (a.currentVersion ?? 1)
+        );
+      });
+      const primary = sorted[0];
+      const secondary = sorted[1];
+      recencyNotes.push(
+        `Version hierarchy: [SOURCE #${primary.id}] "${primary.title}" (${primary.status}, v${primary.currentVersion ?? 1}) vs [SOURCE #${secondary.id}] "${secondary.title}" (${secondary.status}, v${secondary.currentVersion ?? 1}). Prioritize ${primary.status} while noting differences.`,
+      );
+    }
+
+    if (countries.size > 1) {
+      const descList = grp
+        .map((g) => `[SOURCE #${g.id}] (${g.country || 'Global'}, ${g.status})`)
+        .join(' vs ');
+      recencyNotes.push(`Regional scope difference: ${descList}.`);
+    }
+  }
+
+  // 2. Check for differing explicit SLA / percentage / day thresholds when two sources cover the same policy/topic
+  const extractMetricTokens = (text: string): Map<string, string[]> => {
+    const out = new Map<string, string[]>();
+    const patterns: Array<{ metric: string; re: RegExp }> = [
+      { metric: 'SLA response time', re: /\b(\d{1,3}\s*(?:min(?:utes?)?|hrs?|hours?))\b/gi },
+      { metric: 'discount cap', re: /\b(\d{1,2}(?:\.\d+)?%\s*(?:max(?:imum)?\s*discount|discount)?)\b/gi },
+      { metric: 'retention / review period', re: /\b(\d{1,3}\s*(?:days?|months?|years?))\b/gi },
+    ];
+    for (const { metric, re } of patterns) {
+      const vals: string[] = [];
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        vals.push(m[1].toLowerCase().replace(/\s+/g, ' ').trim());
+        if (vals.length >= 4) break;
+      }
+      if (vals.length > 0) out.set(metric, Array.from(new Set(vals)));
+    }
+    return out;
+  };
+
+  for (let i = 0; i < Math.min(sources.length, 4); i++) {
+    for (let j = i + 1; j < Math.min(sources.length, 4); j++) {
+      const a = sources[i];
+      const b = sources[j];
+      const tokensA = new Set(extractMeaningfulTokens(a.title));
+      const tokensB = new Set(extractMeaningfulTokens(b.title));
+      let overlap = 0;
+      for (const t of tokensA) {
+        if (tokensB.has(t)) overlap += 1;
+      }
+      const sameSubject =
+        overlap >= 2 ||
+        (a.assetKey && b.assetKey && a.assetKey === b.assetKey) ||
+        a.masterAssetId === b.id ||
+        b.masterAssetId === a.id;
+
+      if (!sameSubject) continue;
+
+      const metricsA = extractMetricTokens(`${a.summary || ''} ${(a.content || '').slice(0, 1800)}`);
+      const metricsB = extractMetricTokens(`${b.summary || ''} ${(b.content || '').slice(0, 1800)}`);
+      for (const [metricName, valsA] of metricsA.entries()) {
+        const valsB = metricsB.get(metricName);
+        if (!valsB || valsB.length === 0) continue;
+        const setA = new Set(valsA);
+        const setB = new Set(valsB);
+        const differs = valsA.some((v) => !setB.has(v)) && valsB.some((v) => !setA.has(v));
+        if (differs) {
+          conflictNotes.push(
+            `Possible ${metricName} difference between [SOURCE #${a.id}] "${a.title}" (${valsA.slice(0, 2).join(', ')}) and [SOURCE #${b.id}] "${b.title}" (${valsB.slice(0, 2).join(', ')}). Highlight both rather than picking silently.`,
+          );
+        }
+      }
+
+      if (
+        (a.status === 'published' && (b.status === 'draft' || b.status === 'in_review')) ||
+        (b.status === 'published' && (a.status === 'draft' || a.status === 'in_review'))
+      ) {
+        const official = a.status === 'published' ? a : b;
+        const pending = a.status === 'published' ? b : a;
+        conflictNotes.push(
+          `[SOURCE #${official.id}] "${official.title}" is Official Published, whereas [SOURCE #${pending.id}] "${pending.title}" is ${pending.status.replace('_', ' ')} — prioritize the published source and flag any pending/unapproved differences.`,
+        );
+      }
+    }
+  }
+
+  const dedupedConflicts = Array.from(new Set(conflictNotes)).slice(0, 3);
+  const dedupedRecency = Array.from(new Set(recencyNotes)).slice(0, 3);
+  const allNotes = [...dedupedConflicts, ...dedupedRecency];
+  return {
+    hasConflicts: dedupedConflicts.length > 0,
+    conflictNotes: dedupedConflicts,
+    recencyNotes: dedupedRecency,
+    summaryText: allNotes.join(' '),
+  };
+}
+
 

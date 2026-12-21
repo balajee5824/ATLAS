@@ -2,13 +2,14 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  CalendarClock,
   Check,
   CheckCircle2,
   Clock,
   Download,
   FileCheck2,
   Filter,
-  Minus,
+  Mail,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -16,11 +17,13 @@ import { hubApi } from '../api';
 import {
   computeVerifiedUntilDate,
   filterVerificationQueue,
-  isReviewApproaching,
+  getReviewStalenessStatus,
+  isPendingPublishWorkflowStatus,
 } from '../../utils/knowledgeEngine';
-import type { HubDocument, HubUser } from '../types';
+import type { HubDocument, HubNotification, HubUser } from '../types';
 import {
   DocumentFileIcon,
+  formatDateTime,
   formatShortDate,
   getDocumentFileTypeDisplay,
   getSourceMeta,
@@ -31,10 +34,14 @@ import { hasPermission } from '../../utils/rbac';
 interface VerificationHubProps {
   user: HubUser;
   documents: HubDocument[];
+  notifications?: HubNotification[];
   previewMode: boolean;
+  embedded?: boolean;
   onOpenDocument: (docId: number, mode?: 'doc-preview' | 'doc-details') => void;
   onDocumentUpdated: (doc: HubDocument) => void;
   onDocumentsBulkUpdated?: (docs: HubDocument[]) => void;
+  onNotificationsUpdated?: (next: HubNotification[]) => void;
+  onRequireSignIn?: () => void;
   onShowToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -44,25 +51,20 @@ function escapeCsvCell(value: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-const REASON_STYLE: Record<string, string> = {
-  'Popular document': 'bg-[#EEF0FF] text-[#4C4CDE] border-[#5B5BF5]/20',
-  Incomplete: 'bg-amber-50 text-amber-800 border-amber-200',
-  'Needs review': 'bg-sky-50 text-sky-800 border-sky-200',
-  'Expiring soon': 'bg-orange-50 text-orange-800 border-orange-200',
-  'Incorrect or Outdated': 'bg-red-50 text-red-700 border-red-200',
-  Duplicate: 'bg-slate-100 text-slate-700 border-slate-200',
-};
-
 export const VerificationHub: React.FC<VerificationHubProps> = ({
   user,
   documents,
+  notifications = [],
   previewMode,
+  embedded = false,
   onOpenDocument,
   onDocumentUpdated,
   onDocumentsBulkUpdated,
+  onNotificationsUpdated,
+  onRequireSignIn,
   onShowToast,
 }) => {
-  const [activeTab, setActiveTab] = useState<'tasks' | 'your_content'>('tasks');
+  const [activeTab, setActiveTab] = useState<'tasks' | 'all_live' | 'your_content'>('tasks');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unverified' | 'verified' | 'deprecated'>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [busyDocId, setBusyDocId] = useState<number | null>(null);
@@ -70,8 +72,10 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
   const [bulkPeriod, setBulkPeriod] = useState<string>('3 months');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [reminderBusy, setReminderBusy] = useState(false);
+  const [escalationBusy, setEscalationBusy] = useState(false);
   const [remindingDocId, setRemindingDocId] = useState<number | null>(null);
   const [lastRemindedByDocId, setLastRemindedByDocId] = useState<Record<number, string>>({});
+  const [showNotificationLog, setShowNotificationLog] = useState(false);
   const canVerify = hasPermission(user.role, 'verify_content');
 
   useEffect(() => {
@@ -90,21 +94,46 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
     };
   }, [canVerify, previewMode]);
 
+  const liveDocs = useMemo(
+    () => documents.filter((d) => !isPendingPublishWorkflowStatus(d.status)),
+    [documents],
+  );
+
   const stalenessStats = useMemo(() => {
-    const activeDocs = documents.filter((d) => d.status !== 'archived');
-    const overdue = activeDocs.filter((d) => d.isOutdated);
-    const expiringSoon = activeDocs.filter(
-      (d) => !d.isOutdated && isReviewApproaching(d.nextReviewDate, 21),
-    );
-    const unverified = activeDocs.filter((d) => d.verificationStatus === 'unverified');
-    return { overdue, expiringSoon, unverified };
-  }, [documents]);
+    const now = new Date();
+    const overdue: HubDocument[] = [];
+    const expiringSoon: HubDocument[] = [];
+    const unverified: HubDocument[] = [];
+    const deprecated: HubDocument[] = [];
+
+    for (const d of liveDocs) {
+      const vStatus = d.verificationStatus || (d.status === 'published' ? 'verified' : 'unverified');
+      const st = getReviewStalenessStatus(d.nextReviewDate, now, 21, d.status);
+      if (d.isOutdated || st.state === 'overdue') overdue.push(d);
+      else if (st.state === 'due_soon') expiringSoon.push(d);
+      if (vStatus === 'unverified') unverified.push(d);
+      if (vStatus === 'deprecated') deprecated.push(d);
+    }
+    return { overdue, expiringSoon, unverified, deprecated };
+  }, [liveDocs]);
 
   const tasksCount = useMemo(
     () =>
       filterVerificationQueue(documents, {
         tab: 'tasks',
-        statusFilter: 'unverified',
+        statusFilter: 'all',
+        sourceFilter: 'all',
+        userFullName: user.fullName,
+        userUid: user.uid,
+      }).length,
+    [documents, user.fullName, user.uid],
+  );
+
+  const yourContentCount = useMemo(
+    () =>
+      filterVerificationQueue(documents, {
+        tab: 'your_content',
+        statusFilter: 'all',
         sourceFilter: 'all',
         userFullName: user.fullName,
         userUid: user.uid,
@@ -125,11 +154,15 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
   );
 
   const sourceOptions = useMemo(() => {
-    const apps = Array.from(new Set(documents.map((d) => d.sourceApp))).filter(Boolean);
+    const apps = Array.from(new Set(liveDocs.map((d) => d.sourceApp))).filter(Boolean);
     return apps.map((app) => ({ app, label: getSourceMeta(app).shortLabel }));
-  }, [documents]);
+  }, [liveDocs]);
 
   const handleAction = async (doc: HubDocument, action: 'verify' | 'deprecate') => {
+    if (previewMode && onRequireSignIn) {
+      onRequireSignIn();
+      return;
+    }
     const reminder = doc.verificationReminder || '3 months';
     setBusyDocId(doc.id);
     try {
@@ -142,13 +175,15 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
           verifiedByName: user.fullName,
           verifiedAt: new Date().toISOString(),
           verifiedUntil: action === 'verify' ? until : null,
+          nextReviewDate: action === 'verify' ? until : doc.nextReviewDate,
+          isOutdated: action === 'verify' ? false : doc.isOutdated,
           verificationReminder: reminder,
         };
         onDocumentUpdated(updated);
         onShowToast(
           action === 'verify'
-            ? `You verified "${doc.title}" until ${formatShortDate(until)}`
-            : `You marked "${doc.title}" as deprecated`,
+            ? `Verified "${doc.title}" until ${formatShortDate(until)}`
+            : `Marked "${doc.title}" as deprecated`,
           action === 'verify' ? 'success' : 'info',
         );
       } else {
@@ -159,8 +194,8 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
         onDocumentUpdated(res.document);
         onShowToast(
           action === 'verify'
-            ? `You verified "${res.document.title}" until ${formatShortDate(res.document.verifiedUntil)}`
-            : `You marked "${res.document.title}" as deprecated`,
+            ? `Verified "${res.document.title}" until ${formatShortDate(res.document.verifiedUntil)}`
+            : `Marked "${res.document.title}" as deprecated`,
           action === 'verify' ? 'success' : 'info',
         );
       }
@@ -204,6 +239,7 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
             verifiedByName: user.fullName,
             verifiedAt: new Date().toISOString(),
             verifiedUntil: until,
+            nextReviewDate: until,
             verificationReminder: bulkPeriod,
             isOutdated: false,
           }));
@@ -255,12 +291,52 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
           return next;
         });
       }
+      if (res.notifications && res.notifications.length > 0 && onNotificationsUpdated) {
+        onNotificationsUpdated([...res.notifications, ...notifications]);
+      }
       onShowToast(res.message, res.remindersSent > 0 ? 'success' : 'info');
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Failed to send reminders.', 'error');
     } finally {
       if (isSingle) setRemindingDocId(null);
       else setReminderBusy(false);
+    }
+  };
+
+  const handleRunReviewEscalations = async () => {
+    if (previewMode) {
+      if (onRequireSignIn) onRequireSignIn();
+      else onShowToast('Sign in to dispatch quarterly review escalations.', 'info');
+      return;
+    }
+    setEscalationBusy(true);
+    try {
+      const res = await hubApi.triggerReviewEscalations();
+      if (res.notifications.length > 0 && onNotificationsUpdated) {
+        onNotificationsUpdated([...res.notifications, ...notifications]);
+      }
+      onShowToast(
+        res.createdCount > 0
+          ? `Dispatched ${res.createdCount} quarterly review reminder & escalation notification(s).`
+          : 'All quarterly review schedules are currently up to date; no new escalations required.',
+        res.createdCount > 0 ? 'success' : 'info',
+      );
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Unable to trigger review escalations.', 'error');
+    } finally {
+      setEscalationBusy(false);
+    }
+  };
+
+  const handleMarkNotificationRead = async (notif: HubNotification) => {
+    if (previewMode || notif.isRead || !onNotificationsUpdated) return;
+    try {
+      const res = await hubApi.markNotificationRead(notif.id);
+      onNotificationsUpdated(
+        notifications.map((n) => (n.id === notif.id ? res.notification : n)),
+      );
+    } catch {
+      // non-fatal
     }
   };
 
@@ -302,456 +378,519 @@ export const VerificationHub: React.FC<VerificationHubProps> = ({
     const url = URL.createObjectURL(blob);
     const link = window.document.createElement('a');
     link.href = url;
-    link.download = `1ch-atlas-governance-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `1ch-atlas-freshness-${new Date().toISOString().slice(0, 10)}.csv`;
     window.document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    onShowToast(`Exported ${rows.length} governance records to CSV.`, 'success');
+    onShowToast(`Exported ${rows.length} live document records to CSV.`, 'success');
   };
 
-  return (
-    <div className="min-h-full bg-[#F8F9FA]">
-      <div className="max-w-[1320px] mx-auto px-5 md:px-8 py-6">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Verification Navigation Panel (Matches Video 2) */}
-          <aside className="lg:col-span-3 bg-white rounded-[14px] border border-slate-200 p-4 space-y-4">
-            <div className="flex items-center gap-2 px-2 pt-1">
-              <ShieldCheck className="w-5 h-5 text-[#1E9E5A]" />
-              <div>
-                <h1 className="workspace-heading text-base font-semibold text-slate-900">
-                  Verification
-                </h1>
-                <p className="text-[11px] text-slate-500">Keep trusted answers fresh</p>
-              </div>
+  const now = new Date();
+  const reviewNotifications = useMemo(
+    () =>
+      notifications.filter(
+        (n) =>
+          n.eventType.includes('review') ||
+          n.eventType.includes('verification') ||
+          n.eventType.includes('outdated') ||
+          n.eventType.includes('reminder'),
+      ),
+    [notifications],
+  );
+
+  const content = (
+    <div className="space-y-4">
+      {/* Scope clarity banner + Freshness Monitor */}
+      <div
+        data-testid="verification-staleness-alert"
+        className="bg-white rounded-2xl border border-black/10 p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-medium text-black">
+              <CalendarClock className="w-4 h-4 text-[#1E9E5A] shrink-0" />
+              <span>Live &amp; Synced Content Freshness Monitor</span>
             </div>
-
-            <nav className="space-y-1" aria-label="Verification sections">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('tasks');
-                  setStatusFilter('all');
-                }}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
-                  activeTab === 'tasks'
-                    ? 'bg-[#EEF0FF] text-[#4C4CDE]'
-                    : 'text-slate-700 hover:bg-[#F5F6FA]'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Tasks</span>
-                </span>
-                <span
-                  className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center tabular-nums shrink-0 ${
-                    activeTab === 'tasks'
-                      ? 'bg-[#5B5BF5] text-white'
-                      : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  {tasksCount}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('your_content');
-                  setStatusFilter('all');
-                }}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
-                  activeTab === 'your_content'
-                    ? 'bg-[#EEF0FF] text-[#4C4CDE]'
-                    : 'text-slate-700 hover:bg-[#F5F6FA]'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Your content</span>
-                </span>
-                <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                  {
-                    filterVerificationQueue(documents, {
-                      tab: 'your_content',
-                      statusFilter: 'all',
-                      sourceFilter: 'all',
-                      userFullName: user.fullName,
-                      userUid: user.uid,
-                    }).length
-                  }
-                </span>
-              </button>
-            </nav>
-
-            <div className="pt-3 border-t border-slate-100 px-2 space-y-2 text-[11px] text-slate-500">
-              <div className="flex items-center gap-2">
-                <span className="w-4 h-4 rounded-full bg-[#1E9E5A] text-white inline-flex items-center justify-center">
-                  <Check className="w-2.5 h-2.5 stroke-[3]" />
-                </span>
-                <span>Verified content boosts search trust</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-4 h-4 rounded-full bg-[#E0483E] text-white inline-flex items-center justify-center">
-                  <Minus className="w-2.5 h-2.5 stroke-[3]" />
-                </span>
-                <span>Deprecated assets warn readers</span>
-              </div>
-            </div>
-          </aside>
-
-          {/* Main Verification Table */}
-          <div className="lg:col-span-9 space-y-4">
-            <div className="bg-white rounded-[14px] border border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <h2 className="workspace-heading text-lg font-semibold text-slate-900">
-                  {activeTab === 'tasks' ? 'Verification Tasks' : 'Your Content'}
-                </h2>
-                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  {activeTab === 'tasks'
-                    ? 'Review popular or flagged documents and verify them as official up-to-date sources.'
-                    : 'Manage verification state and scheduled reminders for documents you own or verified.'}
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-[#FAFBFD] text-slate-600">
-                  <Filter className="w-3.5 h-3.5 text-slate-400" />
-                  <select
-                    value={statusFilter}
-                    onChange={(e) =>
-                      setStatusFilter(
-                        e.target.value as 'all' | 'unverified' | 'verified' | 'deprecated',
-                      )
-                    }
-                    aria-label="Filter by verification status"
-                    className="bg-transparent text-xs font-medium text-slate-700 focus:outline-none cursor-pointer"
-                  >
-                    <option value="all">All statuses</option>
-                    <option value="unverified">Not verified</option>
-                    <option value="verified">Verified</option>
-                    <option value="deprecated">Deprecated</option>
-                  </select>
-                </div>
-
-                <select
-                  value={sourceFilter}
-                  onChange={(e) => setSourceFilter(e.target.value)}
-                  aria-label="Filter by source app"
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 cursor-pointer"
-                >
-                  <option value="all">All apps</option>
-                  {sourceOptions.map((opt) => (
-                    <option key={opt.app} value={opt.app}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-
-                {canVerify && (
-                  <button
-                    type="button"
-                    disabled={reminderBusy}
-                    onClick={() => void handleSendReminders()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    <Bell className="w-3.5 h-3.5" />
-                    <span>{reminderBusy ? 'Sending...' : 'Send Reminders'}</span>
-                  </button>
-                )}
-
+            <p className="text-xs text-neutral-600 leading-relaxed">
+              Tracks accuracy and 90-day review deadlines for already-published assets and synced external files. Unpublished drafts stay in Publish Approvals until approved.
+            </p>
+          </div>
+          {canVerify && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {stalenessStats.overdue.length > 0 && (
                 <button
                   type="button"
-                  onClick={handleExportGovernanceCsv}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium cursor-pointer"
+                  disabled={reminderBusy}
+                  onClick={() =>
+                    void handleSendReminders(
+                      stalenessStats.overdue.map((d) => d.id),
+                      false,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export CSV</span>
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>
+                    {reminderBusy
+                      ? 'Dispatching...'
+                      : `Remind Overdue (${stalenessStats.overdue.length})`}
+                  </span>
                 </button>
-              </div>
-            </div>
-
-            {/* Automated Staleness & Owner Reminder Alert Strip */}
-            {(stalenessStats.overdue.length > 0 ||
-              stalenessStats.expiringSoon.length > 0 ||
-              stalenessStats.unverified.length > 0) && (
-              <div
-                data-testid="verification-staleness-alert"
-                className="bg-white rounded-[14px] border border-amber-200/90 atlas-surface-raised px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+              )}
+              <button
+                type="button"
+                disabled={escalationBusy}
+                onClick={() => void handleRunReviewEscalations()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/15 bg-white hover:bg-neutral-50 text-xs font-medium text-black whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-950">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>Freshness Monitor</span>
-                  </span>
-                  <span className="text-slate-600 tabular-nums">
-                    <strong className="text-red-700">{stalenessStats.overdue.length}</strong> overdue
-                  </span>
-                  <span className="text-slate-600 tabular-nums">
-                    <strong className="text-amber-700">{stalenessStats.expiringSoon.length}</strong> due within 21d
-                  </span>
-                  <span className="text-slate-600 tabular-nums">
-                    <strong className="text-slate-900">{stalenessStats.unverified.length}</strong> unverified (gated from non-Admins)
-                  </span>
-                </div>
-                {canVerify && stalenessStats.overdue.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={reminderBusy}
-                    onClick={() =>
-                      void handleSendReminders(
-                        stalenessStats.overdue.map((d) => d.id),
-                        false,
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>
-                      {reminderBusy
-                        ? 'Dispatching...'
-                        : `Remind ${stalenessStats.overdue.length} Overdue Owner${
-                            stalenessStats.overdue.length === 1 ? '' : 's'
-                          }`}
-                    </span>
-                  </button>
-                )}
-              </div>
-            )}
-
-            {canVerify && selectedIds.length > 0 && (
-              <div
-                className="bg-[#EEF2FF] border border-[#2F55FA]/30 rounded-[14px] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
-                data-testid="verification-bulk-bar"
+                <Bell className="w-3.5 h-3.5" />
+                <span>{escalationBusy ? 'Checking...' : 'Run Quarterly Escalations'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportGovernanceCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/15 bg-white hover:bg-neutral-50 text-xs font-medium text-neutral-700 whitespace-nowrap cursor-pointer"
               >
-                <div className="font-semibold text-[#1E3A8A]">
-                  {selectedIds.length} document{selectedIds.length === 1 ? '' : 's'} selected
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={bulkPeriod}
-                    onChange={(e) => setBulkPeriod(e.target.value)}
-                    aria-label="Bulk verification duration"
-                    className="rounded-lg border border-[#2F55FA]/30 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
-                  >
-                    <option value="3 months">Verify for 3 months</option>
-                    <option value="6 months">Verify for 6 months</option>
-                    <option value="1 year">Verify for 1 year</option>
-                  </select>
-                  <button
-                    type="button"
-                    disabled={bulkBusy}
-                    onClick={() => void handleBulkVerify()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1E9E5A] hover:bg-emerald-700 text-white font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>{bulkBusy ? 'Verifying...' : `Verify Selected (${selectedIds.length})`}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedIds([])}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="bg-white rounded-[14px] border border-slate-200/80 atlas-surface-raised atlas-table-wrap">
-              <table className="w-full table-fixed text-left border-collapse min-w-[780px]">
-                <thead>
-                  <tr className="border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    {canVerify && (
-                      <th className="py-3 pl-4 pr-1 w-[40px]">
-                        <input
-                          type="checkbox"
-                          aria-label="Select all visible documents"
-                          checked={allVisibleSelected}
-                          onChange={toggleSelectAllVisible}
-                          className="rounded border-slate-300 text-[#2F55FA] cursor-pointer"
-                        />
-                      </th>
-                    )}
-                    <th className="py-3 px-5 whitespace-nowrap w-[40%]">Name</th>
-                    <th className="py-3 px-4 whitespace-nowrap w-[10%]">Views</th>
-                    <th className="py-3 px-4 whitespace-nowrap w-[23%]">
-                      {activeTab === 'tasks' ? 'Needed by' : 'Last verified'}
-                    </th>
-                    {canVerify && (
-                      <th className="py-3 px-5 text-right whitespace-nowrap w-[23%]">Action</th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {rows.map((doc) => {
-                    const src = getSourceMeta(doc.sourceApp);
-                    const fileMeta = getDocumentFileTypeDisplay(doc);
-                    const vStatus =
-                      doc.verificationStatus ||
-                      (doc.status === 'published' ? 'verified' : 'unverified');
-                    const reason =
-                      doc.verificationReason ||
-                      ((doc.viewCount ?? 0) > 100 ? 'Popular document' : 'Needs periodic review');
-                    const reasonClass =
-                      REASON_STYLE[reason] || 'bg-slate-100 text-slate-700 border-slate-200';
-                    const isBusy = busyDocId === doc.id;
-                    const isChecked = selectedIds.includes(doc.id);
-
-                    return (
-                      <tr
-                        key={doc.id}
-                        className={`transition-colors ${
-                          isChecked ? 'bg-[#EEF2FF]/60' : 'hover:bg-[#F8F9FC]'
-                        }`}
-                      >
-                        {canVerify && (
-                          <td className="py-3.5 pl-4 pr-1 align-middle">
-                            <input
-                              type="checkbox"
-                              aria-label={`Select ${doc.title}`}
-                              checked={isChecked}
-                              onChange={() => toggleRowSelection(doc.id)}
-                              className="rounded border-slate-300 text-[#2F55FA] cursor-pointer"
-                            />
-                          </td>
-                        )}
-                        <td className="py-3.5 px-5 align-middle overflow-hidden">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
-                              <DocumentFileIcon doc={doc} className="w-5 h-5" showSourceBadge />
-                            </span>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 min-w-0 leading-snug">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenDocument(doc.id, 'doc-preview')}
-                                  className="font-semibold text-[#4C4CDE] hover:underline truncate min-w-0 text-left cursor-pointer"
-                                >
-                                  {doc.title}
-                                </button>
-                                <VerificationBadge
-                                  status={vStatus}
-                                  verifiedByName={doc.verifiedByName}
-                                  verifiedUntil={doc.verifiedUntil}
-                                />
-                              </div>
-                              <p className="text-[11px] text-slate-500 truncate mt-0.5 leading-snug">
-                                {fileMeta.label} · {src.shortLabel} · {doc.ownerName || 'Unassigned'}
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-
-                        <td className="py-3.5 px-4 align-middle text-slate-700 font-medium tabular-nums whitespace-nowrap">
-                          {(doc.viewCount ?? 0).toLocaleString()}
-                        </td>
-
-                        <td className="py-3.5 px-4 align-middle overflow-hidden">
-                          {activeTab === 'tasks' ? (
-                            <div className="space-y-1 min-w-0">
-                              <span
-                                className={`inline-flex items-center px-2 py-1 rounded-md border text-[11px] leading-none font-medium whitespace-nowrap max-w-full truncate ${reasonClass}`}
-                              >
-                                {reason}
-                              </span>
-                              <p className="text-[11px] text-slate-500 truncate leading-snug">
-                                {doc.verificationRequestedBy
-                                  ? `Requested by ${doc.verificationRequestedBy}`
-                                  : `Owner: ${doc.ownerName || 'Brand/Marketing'}`}
-                              </p>
-                            </div>
-                          ) : (
-                            <div className="space-y-0.5 min-w-0">
-                              {vStatus === 'verified' ? (
-                                <>
-                                  <span className="block text-emerald-700 font-medium truncate leading-snug">
-                                    Verified until {formatShortDate(doc.verifiedUntil)}
-                                  </span>
-                                  <p className="text-[11px] text-slate-400 truncate leading-snug">
-                                    By {doc.verifiedByName || user.fullName}
-                                  </p>
-                                </>
-                              ) : vStatus === 'deprecated' ? (
-                                <span className="text-[#E0483E] font-medium leading-snug">Deprecated</span>
-                              ) : (
-                                <span className="text-slate-500 leading-snug">Never verified before</span>
-                              )}
-                            </div>
-                          )}
-                        </td>
-
-                        {canVerify && (
-                          <td className="py-3.5 px-5 align-middle text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={remindingDocId === doc.id}
-                                onClick={() => void handleSendReminders([doc.id], true)}
-                                title={
-                                  lastRemindedByDocId[doc.id]
-                                    ? `Last reminded ${formatShortDate(lastRemindedByDocId[doc.id])}`
-                                    : `Send review reminder to ${doc.ownerName || 'document owner'}`
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
-                              >
-                                <Bell className="w-3 h-3" />
-                                <span>
-                                  {remindingDocId === doc.id
-                                    ? '...'
-                                    : lastRemindedByDocId[doc.id]
-                                      ? 'Reminded'
-                                      : 'Remind'}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleAction(doc, 'verify')}
-                                className={`inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                                  vStatus === 'verified'
-                                    ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
-                                    : 'bg-[#1E9E5A] hover:bg-emerald-700 text-white'
-                                }`}
-                              >
-                                {vStatus === 'verified' ? 'Re-verify' : 'Verify'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleAction(doc, 'deprecate')}
-                                className={`inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                                  vStatus === 'deprecated'
-                                    ? 'bg-[#E0483E] text-white'
-                                    : 'border border-red-200 bg-white text-[#E0483E] hover:bg-red-50'
-                                }`}
-                              >
-                                Deprecate
-                              </button>
-                            </div>
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-
-                  {rows.length === 0 && (
-                    <tr>
-                      <td colSpan={canVerify ? 5 : 3} className="py-14 text-center">
-                        <CheckCircle2 className="w-7 h-7 text-[#1E9E5A] mx-auto mb-2" />
-                        <p className="text-sm font-medium text-slate-900">All caught up!</p>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          No verification items match your current filter.
-                        </p>
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
             </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-black/10 text-xs">
+          <div className="px-3 py-2.5 rounded-xl bg-[#faf8f7]">
+            <p className="text-[11px] text-neutral-500">Action Needed</p>
+            <p className="text-lg font-medium text-black tabular-nums mt-0.5">{tasksCount}</p>
+          </div>
+          <div className="px-3 py-2.5 rounded-xl bg-[#faf8f7]">
+            <p className="text-[11px] text-neutral-500">Overdue Quarterly</p>
+            <p className="text-lg font-medium text-red-700 tabular-nums mt-0.5">
+              {stalenessStats.overdue.length}
+            </p>
+          </div>
+          <div className="px-3 py-2.5 rounded-xl bg-[#faf8f7]">
+            <p className="text-[11px] text-neutral-500">Due Within 21 Days</p>
+            <p className="text-lg font-medium text-amber-700 tabular-nums mt-0.5">
+              {stalenessStats.expiringSoon.length}
+            </p>
+          </div>
+          <div className="px-3 py-2.5 rounded-xl bg-[#faf8f7]">
+            <p className="text-[11px] text-neutral-500">Unverified Synced</p>
+            <p className="text-lg font-medium text-slate-900 tabular-nums mt-0.5">
+              {stalenessStats.unverified.length}
+            </p>
           </div>
         </div>
       </div>
+
+      {/* Filter & View Controls */}
+      <div className="bg-white rounded-2xl border border-black/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-neutral-100">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('tasks');
+              setStatusFilter('all');
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === 'tasks'
+                ? 'bg-white text-black shadow-xs'
+                : 'text-neutral-600 hover:text-black'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span>Action Needed ({tasksCount})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('all_live');
+              setStatusFilter('all');
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === 'all_live'
+                ? 'bg-white text-black shadow-xs'
+                : 'text-neutral-600 hover:text-black'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span>All Live &amp; Synced ({liveDocs.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('your_content');
+              setStatusFilter('all');
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === 'your_content'
+                ? 'bg-white text-black shadow-xs'
+                : 'text-neutral-600 hover:text-black'
+            }`}
+          >
+            <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Your Content ({yourContentCount})</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-black/15 bg-white text-neutral-700">
+            <Filter className="w-3.5 h-3.5 text-neutral-400" />
+            <select
+              value={statusFilter}
+              onChange={(e) =>
+                setStatusFilter(
+                  e.target.value as 'all' | 'unverified' | 'verified' | 'deprecated',
+                )
+              }
+              aria-label="Filter by verification status"
+              className="bg-transparent text-xs font-medium text-neutral-800 focus:outline-none cursor-pointer"
+            >
+              <option value="all">All trust states</option>
+              <option value="unverified">Not verified</option>
+              <option value="verified">Verified</option>
+              <option value="deprecated">Deprecated</option>
+            </select>
+          </div>
+
+          <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value)}
+            aria-label="Filter by source app"
+            className="px-2.5 py-1.5 rounded-lg border border-black/15 bg-white text-xs font-medium text-neutral-800 cursor-pointer"
+          >
+            <option value="all">All sources</option>
+            {sourceOptions.map((opt) => (
+              <option key={opt.app} value={opt.app}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setShowNotificationLog((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap cursor-pointer ${
+              showNotificationLog
+                ? 'border-black bg-black text-white'
+                : 'border-black/15 bg-white text-neutral-700 hover:bg-neutral-50'
+            }`}
+          >
+            <Mail className="w-3.5 h-3.5" />
+            <span>Reminder Log ({reviewNotifications.length || notifications.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Bulk Verify Bar */}
+      {canVerify && selectedIds.length > 0 && (
+        <div
+          className="bg-[#EEF2FF] border border-[#2F55FA]/30 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+          data-testid="verification-bulk-bar"
+        >
+          <div className="font-semibold text-[#1E3A8A] tabular-nums">
+            {selectedIds.length} document{selectedIds.length === 1 ? '' : 's'} selected
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={bulkPeriod}
+              onChange={(e) => setBulkPeriod(e.target.value)}
+              aria-label="Bulk verification duration"
+              className="rounded-lg border border-[#2F55FA]/30 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              <option value="3 months">Verify for 3 months</option>
+              <option value="6 months">Verify for 6 months</option>
+              <option value="1 year">Verify for 1 year</option>
+            </select>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkVerify()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1E9E5A] hover:bg-emerald-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{bulkBusy ? 'Verifying...' : `Verify Selected (${selectedIds.length})`}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Unified Freshness & Verification Table */}
+      <div className="bg-white rounded-2xl border border-black/10 atlas-table-wrap overflow-hidden">
+        <table className="w-full table-fixed text-left border-collapse min-w-[780px]">
+          <thead>
+            <tr className="border-b border-black/10 text-[11px] font-mono-identia uppercase tracking-wider text-neutral-500">
+              {canVerify && (
+                <th className="py-3 pl-4 pr-1 w-[40px]">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all visible documents"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                    className="rounded border-slate-300 text-[#2F55FA] cursor-pointer"
+                  />
+                </th>
+              )}
+              <th className="py-3 px-4 whitespace-nowrap w-[39%]">Document &amp; Owner</th>
+              <th className="py-3 px-4 whitespace-nowrap w-[10%]">Views</th>
+              <th className="py-3 px-4 whitespace-nowrap w-[25%]">Review State &amp; Schedule</th>
+              {canVerify && (
+                <th className="py-3 px-5 text-right whitespace-nowrap w-[22%]">Actions</th>
+              )}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-black/10 text-xs">
+            {rows.map((doc) => {
+              const src = getSourceMeta(doc.sourceApp);
+              const fileMeta = getDocumentFileTypeDisplay(doc);
+              const vStatus =
+                doc.verificationStatus ||
+                (doc.status === 'published' ? 'verified' : 'unverified');
+              const staleness = getReviewStalenessStatus(doc.nextReviewDate, now, 21, doc.status);
+              const reasonLabel =
+                staleness.state === 'overdue'
+                  ? staleness.label
+                  : staleness.state === 'due_soon'
+                    ? staleness.label
+                    : doc.verificationReason ||
+                      (vStatus === 'unverified'
+                        ? 'Synced / awaiting verification'
+                        : vStatus === 'deprecated'
+                          ? 'Marked deprecated'
+                          : 'Verified');
+              const isBusy = busyDocId === doc.id;
+              const isChecked = selectedIds.includes(doc.id);
+
+              return (
+                <tr
+                  key={doc.id}
+                  className={`transition-colors ${
+                    isChecked ? 'bg-[#EEF2FF]/60' : 'hover:bg-[#FAF8F7]'
+                  }`}
+                >
+                  {canVerify && (
+                    <td className="py-3.5 pl-4 pr-1 align-middle">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${doc.title}`}
+                        checked={isChecked}
+                        onChange={() => toggleRowSelection(doc.id)}
+                        className="rounded border-slate-300 text-[#2F55FA] cursor-pointer"
+                      />
+                    </td>
+                  )}
+                  <td className="py-3.5 px-4 align-middle overflow-hidden">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                        <DocumentFileIcon doc={doc} className="w-5 h-5" showSourceBadge />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0 leading-snug">
+                          <button
+                            type="button"
+                            onClick={() => onOpenDocument(doc.id, 'doc-preview')}
+                            className="font-medium text-black hover:underline truncate min-w-0 text-left cursor-pointer"
+                          >
+                            {doc.title}
+                          </button>
+                          <VerificationBadge
+                            status={vStatus}
+                            verifiedByName={doc.verifiedByName}
+                            verifiedUntil={doc.verifiedUntil}
+                          />
+                        </div>
+                        <p className="text-[11px] text-neutral-500 truncate mt-0.5 leading-snug">
+                          {fileMeta.label} · {src.shortLabel} · {doc.ownerName || 'Unassigned'}
+                        </p>
+                      </div>
+                    </div>
+                  </td>
+
+                  <td className="py-3.5 px-4 align-middle text-neutral-700 font-medium tabular-nums whitespace-nowrap">
+                    {(doc.viewCount ?? 0).toLocaleString()}
+                  </td>
+
+                  <td className="py-3.5 px-4 align-middle overflow-hidden">
+                    <div className="space-y-0.5 min-w-0">
+                      <p
+                        className={`font-medium truncate leading-snug ${
+                          staleness.state === 'overdue' || vStatus === 'deprecated'
+                            ? 'text-red-700'
+                            : staleness.state === 'due_soon' || vStatus === 'unverified'
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                        }`}
+                      >
+                        {reasonLabel}
+                      </p>
+                      <p className="text-[11px] text-neutral-500 truncate leading-snug tabular-nums">
+                        {doc.nextReviewDate
+                          ? `Next review: ${formatShortDate(doc.nextReviewDate)}`
+                          : doc.verifiedUntil
+                            ? `Valid until ${formatShortDate(doc.verifiedUntil)}`
+                            : doc.verificationRequestedBy
+                              ? `Requested by ${doc.verificationRequestedBy}`
+                              : 'No review date set'}
+                      </p>
+                    </div>
+                  </td>
+
+                  {canVerify && (
+                    <td className="py-3.5 px-5 align-middle text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={remindingDocId === doc.id}
+                          onClick={() => void handleSendReminders([doc.id], true)}
+                          title={
+                            lastRemindedByDocId[doc.id]
+                              ? `Last reminded ${formatShortDate(lastRemindedByDocId[doc.id])}`
+                              : `Send review reminder to ${doc.ownerName || 'document owner'}`
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-black/15 bg-white hover:bg-neutral-50 text-neutral-700 text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Bell className="w-3 h-3" />
+                          <span>
+                            {remindingDocId === doc.id
+                              ? '...'
+                              : lastRemindedByDocId[doc.id]
+                                ? 'Reminded'
+                                : 'Remind'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleAction(doc, 'verify')}
+                          className={`inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
+                            vStatus === 'verified' && staleness.state === 'ok'
+                              ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
+                              : 'bg-[#1E9E5A] hover:bg-emerald-700 text-white'
+                          }`}
+                        >
+                          {vStatus === 'verified' ? 'Re-verify' : 'Verify'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleAction(doc, 'deprecate')}
+                          className={`inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs leading-none font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
+                            vStatus === 'deprecated'
+                              ? 'bg-[#E0483E] text-white'
+                              : 'border border-red-200 bg-white text-[#E0483E] hover:bg-red-50'
+                          }`}
+                        >
+                          Deprecate
+                        </button>
+                      </div>
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+
+            {rows.length === 0 && (
+              <tr>
+                <td colSpan={canVerify ? 5 : 3} className="py-14 text-center">
+                  <CheckCircle2 className="w-7 h-7 text-[#1E9E5A] mx-auto mb-2" />
+                  <p className="text-sm font-medium text-slate-900">All live content is fresh</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    No published or synced items need verification right now.
+                  </p>
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Collapsible In-App & Email Notification Log */}
+      {showNotificationLog && (
+        <div className="bg-white rounded-2xl border border-black/10 overflow-hidden">
+          <div className="px-6 py-4 border-b border-black/10 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Mail className="w-4 h-4 text-black shrink-0" />
+              <h3 className="text-sm font-medium text-black">
+                In-App &amp; Email Review Notification Log
+              </h3>
+            </div>
+            <span className="text-xs text-neutral-500 tabular-nums shrink-0">
+              {notifications.length} alerts
+            </span>
+          </div>
+          <div className="divide-y divide-black/10 max-h-[380px] overflow-y-auto">
+            {notifications.map((n) => (
+              <div
+                key={n.id}
+                className={`px-5 py-3.5 text-xs space-y-1.5 ${
+                  n.isRead ? 'bg-white' : 'bg-[#fdf8f5]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="font-medium text-black leading-snug min-w-0 flex-1 break-words">
+                    {n.title}
+                  </span>
+                  <span className="font-mono-identia text-[10px] text-neutral-400 uppercase whitespace-nowrap shrink-0 mt-0.5">
+                    {n.channel === 'in_app_and_email'
+                      ? 'In-App + Email'
+                      : n.channel.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                <p className="text-neutral-600 leading-relaxed">{n.message}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-neutral-400">
+                  <span className="tabular-nums">
+                    {formatDateTime(n.createdAt)} · Email: {n.emailStatus}
+                  </span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {n.documentId && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDocument(n.documentId!, 'doc-details')}
+                        className="text-black hover:underline cursor-pointer"
+                      >
+                        Open asset
+                      </button>
+                    )}
+                    {!n.isRead && !previewMode && onNotificationsUpdated && (
+                      <button
+                        type="button"
+                        onClick={() => handleMarkNotificationRead(n)}
+                        className="text-neutral-600 hover:text-black underline cursor-pointer"
+                      >
+                        Mark read
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {notifications.length === 0 && (
+              <div className="px-6 py-8 text-xs text-neutral-500 text-center">
+                No review reminders or governance notifications recorded yet.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
+  return (
+    <div className="min-h-full bg-[#F8F9FA]">
+      <div className="max-w-[1320px] mx-auto px-5 md:px-8 py-6">{content}</div>
     </div>
   );
 };

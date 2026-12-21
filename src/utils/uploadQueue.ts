@@ -2,13 +2,20 @@ export const MAX_UPLOAD_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
 export const SUPPORTED_UPLOAD_EXTENSIONS = new Set([
   'docx',
+  'doc',
   'pdf',
   'pptx',
   'ppt',
   'xlsx',
   'xls',
+  'csv',
   'md',
   'txt',
+  'json',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
 ]);
 
 export type BatchUploadItemStatus =
@@ -41,7 +48,7 @@ export function validateUploadFile(file: UploadFileDescriptor): FileValidationRe
     return {
       valid: false,
       ext,
-      error: `Unsupported format "${ext ? `.${ext}` : 'unknown'}". Supported: .docx, .pdf, .pptx, .ppt, .xlsx, .xls, .md, .txt.`,
+      error: `Unsupported format "${ext ? `.${ext}` : 'unknown'}". Supported: .docx, .doc, .pdf, .pptx, .ppt, .xlsx, .xls, .csv, .md, .txt, .json, .png, .jpg, .webp.`,
     };
   }
   if (file.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
@@ -78,6 +85,20 @@ export function inferDocTypeFromExtension(ext: string): string {
   if (lower === 'xlsx' || lower === 'xls' || lower === 'csv') return 'spreadsheet';
   if (lower === 'pdf') return 'case_study';
   return 'document';
+}
+
+export function createUploadIdempotencyKey(): string {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.randomUUID) {
+    return `up-${globalThis.crypto.randomUUID()}`;
+  }
+  return `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function isTransientUploadFailure(status: number, message = ''): boolean {
+  if (status === 0 || status === 408 || status === 429 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return /network error|timed out|timeout|econnreset|temporarily unavailable/i.test(message);
 }
 
 export interface BatchSummary {

@@ -7,7 +7,9 @@ import {
   notifySessionExpired,
   refreshPersonaSession,
 } from '../lib/firebase';
+import { isTransientUploadFailure } from '../utils/uploadQueue';
 import type {
+  EnterpriseKnowledgeGraph,
   HubAnalytics,
   HubApprovalAction,
   HubAuditLog,
@@ -537,18 +539,140 @@ export const hubApi = {
     document: HubDocument;
     duplicate: { duplicateOfId: number; duplicateTitle: string; similarity: number } | null;
   }> {
-    const runUploadAttempt = (
+    const cloneUploadFormData = (src: FormData): FormData => {
+      const next = new FormData();
+      src.forEach((value, key) => {
+        if (value instanceof File) {
+          next.append(key, value, value.name);
+        } else {
+          next.append(key, value);
+        }
+      });
+      return next;
+    };
+
+    const runFetchFallback = async (
       bearerToken: string,
-      allowRetry: boolean,
+      allowAuthRetry: boolean,
       uploadEpoch: number,
     ): Promise<{
       document: HubDocument;
       duplicate: { duplicateOfId: number; duplicateTitle: string; similarity: number } | null;
+      idempotentReplay?: boolean;
+    }> => {
+      if (options?.signal?.aborted) {
+        throw new Error('Upload was cancelled.');
+      }
+      options?.onProgress?.({
+        phase: 'processing',
+        loaded: 0,
+        total: 0,
+        percent: 95,
+      });
+      const res = await fetch('/api/app/documents/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: cloneUploadFormData(formData),
+        signal: options?.signal,
+      });
+
+      if (res.status === 401 && allowAuthRetry) {
+        if (getSessionEpoch() !== uploadEpoch) throw new SessionExpiredError();
+        const refreshed = await refreshPersonaSession(bearerToken);
+        if (refreshed && getSessionEpoch() === uploadEpoch) {
+          return runFetchFallback(refreshed, false, uploadEpoch);
+        }
+        if (getSessionEpoch() === uploadEpoch) {
+          clearPersonaSessionToken();
+          notifySessionExpired();
+        }
+        throw new SessionExpiredError();
+      }
+      if (res.status === 401) {
+        if (getSessionEpoch() === uploadEpoch) {
+          clearPersonaSessionToken();
+          notifySessionExpired();
+        }
+        throw new SessionExpiredError();
+      }
+
+      const rawText = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+      if (res.ok) {
+        const docCandidate = data?.document as Partial<HubDocument> | undefined;
+        if (!docCandidate || typeof docCandidate !== 'object' || typeof docCandidate.id !== 'number') {
+          throw new Error('Server returned an incomplete document response during upload. Please try again.');
+        }
+        return data as {
+          document: HubDocument;
+          duplicate: { duplicateOfId: number; duplicateTitle: string; similarity: number } | null;
+          idempotentReplay?: boolean;
+        };
+      }
+      const serverMsg =
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `Upload failed (HTTP ${res.status}). Please try again.`;
+      throw new Error(serverMsg);
+    };
+
+    const runUploadAttempt = (
+      bearerToken: string,
+      allowAuthRetry: boolean,
+      transientRetriesRemaining: number,
+      uploadEpoch: number,
+    ): Promise<{
+      document: HubDocument;
+      duplicate: { duplicateOfId: number; duplicateTitle: string; similarity: number } | null;
+      idempotentReplay?: boolean;
     }> =>
       new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         let lastLoaded = 0;
         let lastTotal = 0;
+
+        const retryTransient = (statusCode: number, message: string): boolean => {
+          if (transientRetriesRemaining <= 0 || options?.signal?.aborted) return false;
+          if (!isTransientUploadFailure(statusCode, message)) return false;
+          window.setTimeout(() => {
+            if (options?.signal?.aborted || getSessionEpoch() !== uploadEpoch) {
+              reject(new Error(options?.signal?.aborted ? 'Upload was cancelled.' : 'Session changed during upload.'));
+              return;
+            }
+            runUploadAttempt(bearerToken, allowAuthRetry, transientRetriesRemaining - 1, uploadEpoch).then(
+              resolve,
+              reject,
+            );
+          }, 900);
+          return true;
+        };
+
+        const fallbackToFetchOrReject = (fallbackReason: string, defaultErrorMessage: string) => {
+          if (options?.signal?.aborted || getSessionEpoch() !== uploadEpoch) {
+            reject(new Error(options?.signal?.aborted ? 'Upload was cancelled.' : 'Session changed during upload.'));
+            return;
+          }
+          console.warn(`XHR upload encountered ${fallbackReason}; retrying via fetch transport.`);
+          runFetchFallback(bearerToken, allowAuthRetry, uploadEpoch).then(resolve, (fetchErr) => {
+            if (fetchErr instanceof SessionExpiredError) {
+              reject(fetchErr);
+              return;
+            }
+            const errMsg =
+              fetchErr instanceof Error && fetchErr.message && fetchErr.message !== 'Failed to fetch'
+                ? fetchErr.message
+                : defaultErrorMessage;
+            reject(new Error(errMsg));
+          });
+        };
 
         const onAbort = () => {
           try {
@@ -573,6 +697,7 @@ export const hubApi = {
         };
 
         xhr.open('POST', '/api/app/documents/upload', true);
+        xhr.timeout = 180_000;
         xhr.withCredentials = true;
         xhr.setRequestHeader('Authorization', `Bearer ${bearerToken}`);
 
@@ -604,14 +729,14 @@ export const hubApi = {
 
         xhr.onload = async () => {
           cleanup();
-          if (xhr.status === 401 && allowRetry) {
+          if (xhr.status === 401 && allowAuthRetry) {
             if (getSessionEpoch() !== uploadEpoch) {
               reject(new SessionExpiredError());
               return;
             }
             const refreshed = await refreshPersonaSession(bearerToken);
             if (refreshed && getSessionEpoch() === uploadEpoch) {
-              runUploadAttempt(refreshed, false, uploadEpoch).then(resolve, reject);
+              runUploadAttempt(refreshed, false, transientRetriesRemaining, uploadEpoch).then(resolve, reject);
               return;
             }
             if (getSessionEpoch() === uploadEpoch) {
@@ -637,10 +762,16 @@ export const hubApi = {
             data = {};
           }
           if (xhr.status >= 200 && xhr.status < 300) {
+            const docCandidate = data?.document as Partial<HubDocument> | undefined;
+            if (!docCandidate || typeof docCandidate !== 'object' || typeof docCandidate.id !== 'number') {
+              reject(new Error('Server returned an incomplete document response during upload. Please try again.'));
+              return;
+            }
             resolve(
               data as {
                 document: HubDocument;
                 duplicate: { duplicateOfId: number; duplicateTitle: string; similarity: number } | null;
+                idempotentReplay?: boolean;
               },
             );
             return;
@@ -649,17 +780,24 @@ export const hubApi = {
             typeof data.error === 'string' && data.error.trim()
               ? data.error
               : `Upload failed (HTTP ${xhr.status}). Please try again.`;
+          if (retryTransient(xhr.status, serverMsg)) {
+            return;
+          }
           reject(new Error(serverMsg));
         };
 
         xhr.onerror = () => {
           cleanup();
-          reject(new Error('Network error during upload. Check your connection and retry.'));
+          const msg = 'Network error during upload. Check your connection and retry.';
+          if (retryTransient(0, msg)) return;
+          fallbackToFetchOrReject('network error (status 0)', msg);
         };
 
         xhr.ontimeout = () => {
           cleanup();
-          reject(new Error('Upload timed out while waiting for the server. Please retry.'));
+          const msg = 'Upload timed out while waiting for the server. Please retry.';
+          if (retryTransient(408, msg)) return;
+          fallbackToFetchOrReject('timeout', msg);
         };
 
         xhr.onabort = () => {
@@ -667,7 +805,7 @@ export const hubApi = {
           reject(new Error('Upload was cancelled.'));
         };
 
-        xhr.send(formData);
+        xhr.send(cloneUploadFormData(formData));
       });
 
     const token = await ensureFreshAuthToken();
@@ -676,7 +814,7 @@ export const hubApi = {
       throw new SessionExpiredError();
     }
     const uploadEpoch = getSessionEpoch();
-    return runUploadAttempt(token, true, uploadEpoch);
+    return runUploadAttempt(token, true, 1, uploadEpoch);
   },
 
   async updateDocument(
@@ -698,15 +836,123 @@ export const hubApi = {
       signal?: AbortSignal;
     },
   ): Promise<{ document: HubDocument; version: HubDocumentVersion }> {
+    const cloneReplaceFormData = (src: FormData): FormData => {
+      const next = new FormData();
+      src.forEach((value, key) => {
+        if (value instanceof File) {
+          next.append(key, value, value.name);
+        } else {
+          next.append(key, value);
+        }
+      });
+      return next;
+    };
+
+    const runFetchFallback = async (
+      bearerToken: string,
+      allowAuthRetry: boolean,
+      replaceEpoch: number,
+    ): Promise<{ document: HubDocument; version: HubDocumentVersion }> => {
+      if (options?.signal?.aborted) {
+        throw new Error('Upload was cancelled.');
+      }
+      options?.onProgress?.({
+        phase: 'processing',
+        loaded: 0,
+        total: 0,
+        percent: 95,
+      });
+      const res = await fetch(`/api/app/documents/${id}/replace`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: cloneReplaceFormData(formData),
+        signal: options?.signal,
+      });
+      if (res.status === 401 && allowAuthRetry) {
+        if (getSessionEpoch() !== replaceEpoch) throw new SessionExpiredError();
+        const refreshed = await refreshPersonaSession(bearerToken);
+        if (refreshed && getSessionEpoch() === replaceEpoch) {
+          return runFetchFallback(refreshed, false, replaceEpoch);
+        }
+        if (getSessionEpoch() === replaceEpoch) {
+          clearPersonaSessionToken();
+          notifySessionExpired();
+        }
+        throw new SessionExpiredError();
+      }
+      if (res.status === 401) {
+        if (getSessionEpoch() === replaceEpoch) {
+          clearPersonaSessionToken();
+          notifySessionExpired();
+        }
+        throw new SessionExpiredError();
+      }
+      const rawText = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+      if (res.ok) {
+        const docCandidate = data?.document as Partial<HubDocument> | undefined;
+        if (!docCandidate || typeof docCandidate !== 'object' || typeof docCandidate.id !== 'number') {
+          throw new Error('Server returned an incomplete document response while uploading the new version. Please try again.');
+        }
+        return data as { document: HubDocument; version: HubDocumentVersion };
+      }
+      const serverMsg =
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `Version upload failed (HTTP ${res.status}).`;
+      throw new Error(serverMsg);
+    };
+
     const runAttempt = (
       bearerToken: string,
-      allowRetry: boolean,
+      allowAuthRetry: boolean,
+      transientRetriesRemaining: number,
       replaceEpoch: number,
     ): Promise<{ document: HubDocument; version: HubDocumentVersion }> =>
       new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         let lastLoaded = 0;
         let lastTotal = 0;
+
+        const retryTransient = (statusCode: number, message: string): boolean => {
+          if (transientRetriesRemaining <= 0 || options?.signal?.aborted) return false;
+          if (!isTransientUploadFailure(statusCode, message)) return false;
+          window.setTimeout(() => {
+            if (options?.signal?.aborted || getSessionEpoch() !== replaceEpoch) {
+              reject(new Error(options?.signal?.aborted ? 'Upload was cancelled.' : 'Session changed during upload.'));
+              return;
+            }
+            runAttempt(bearerToken, allowAuthRetry, transientRetriesRemaining - 1, replaceEpoch).then(resolve, reject);
+          }, 900);
+          return true;
+        };
+
+        const fallbackToFetchOrReject = (fallbackReason: string, defaultErrorMessage: string) => {
+          if (options?.signal?.aborted || getSessionEpoch() !== replaceEpoch) {
+            reject(new Error(options?.signal?.aborted ? 'Upload was cancelled.' : 'Session changed during upload.'));
+            return;
+          }
+          console.warn(`XHR version upload encountered ${fallbackReason}; retrying via fetch transport.`);
+          runFetchFallback(bearerToken, allowAuthRetry, replaceEpoch).then(resolve, (fetchErr) => {
+            if (fetchErr instanceof SessionExpiredError) {
+              reject(fetchErr);
+              return;
+            }
+            const errMsg =
+              fetchErr instanceof Error && fetchErr.message && fetchErr.message !== 'Failed to fetch'
+                ? fetchErr.message
+                : defaultErrorMessage;
+            reject(new Error(errMsg));
+          });
+        };
 
         const onAbort = () => {
           try {
@@ -731,6 +977,7 @@ export const hubApi = {
         };
 
         xhr.open('POST', `/api/app/documents/${id}/replace`, true);
+        xhr.timeout = 180_000;
         xhr.withCredentials = true;
         xhr.setRequestHeader('Authorization', `Bearer ${bearerToken}`);
 
@@ -762,14 +1009,14 @@ export const hubApi = {
 
         xhr.onload = async () => {
           cleanup();
-          if (xhr.status === 401 && allowRetry) {
+          if (xhr.status === 401 && allowAuthRetry) {
             if (getSessionEpoch() !== replaceEpoch) {
               reject(new SessionExpiredError());
               return;
             }
             const refreshed = await refreshPersonaSession(bearerToken);
             if (refreshed && getSessionEpoch() === replaceEpoch) {
-              runAttempt(refreshed, false, replaceEpoch).then(resolve, reject);
+              runAttempt(refreshed, false, transientRetriesRemaining, replaceEpoch).then(resolve, reject);
               return;
             }
             if (getSessionEpoch() === replaceEpoch) {
@@ -795,6 +1042,11 @@ export const hubApi = {
             data = {};
           }
           if (xhr.status >= 200 && xhr.status < 300) {
+            const docCandidate = data?.document as Partial<HubDocument> | undefined;
+            if (!docCandidate || typeof docCandidate !== 'object' || typeof docCandidate.id !== 'number') {
+              reject(new Error('Server returned an incomplete document response while uploading the new version. Please try again.'));
+              return;
+            }
             resolve(data as { document: HubDocument; version: HubDocumentVersion });
             return;
           }
@@ -802,17 +1054,24 @@ export const hubApi = {
             typeof data.error === 'string' && data.error.trim()
               ? data.error
               : `Version upload failed (HTTP ${xhr.status}).`;
+          if (retryTransient(xhr.status, serverMsg)) {
+            return;
+          }
           reject(new Error(serverMsg));
         };
 
         xhr.onerror = () => {
           cleanup();
-          reject(new Error('Network error while uploading new version.'));
+          const msg = 'Network error while uploading new version.';
+          if (retryTransient(0, msg)) return;
+          fallbackToFetchOrReject('network error (status 0)', msg);
         };
 
         xhr.ontimeout = () => {
           cleanup();
-          reject(new Error('Version upload timed out. Please retry.'));
+          const msg = 'Version upload timed out. Please retry.';
+          if (retryTransient(408, msg)) return;
+          fallbackToFetchOrReject('timeout', msg);
         };
 
         xhr.onabort = () => {
@@ -820,7 +1079,7 @@ export const hubApi = {
           reject(new Error('Upload was cancelled.'));
         };
 
-        xhr.send(formData);
+        xhr.send(cloneReplaceFormData(formData));
       });
 
     const token = await ensureFreshAuthToken();
@@ -829,7 +1088,7 @@ export const hubApi = {
       throw new SessionExpiredError();
     }
     const replaceEpoch = getSessionEpoch();
-    return runAttempt(token, true, replaceEpoch);
+    return runAttempt(token, true, 1, replaceEpoch);
   },
 
   async bulkDocumentAction(payload: {
@@ -1111,7 +1370,7 @@ export const hubApi = {
         message: HubChatMessage;
         timings?: AiTimings;
       },
-      { sessionId: number; steps?: HubChatStep[] }
+      { sessionId: number; steps?: HubChatStep[]; graphEntities?: string[]; conflictSummary?: string }
     >,
   ): Promise<{ sessionId: number; session?: HubChatSession; message: HubChatMessage; timings?: AiTimings }> {
     return consumeSseStream<
@@ -1121,8 +1380,22 @@ export const hubApi = {
         message: HubChatMessage;
         timings?: AiTimings;
       },
-      { sessionId: number; steps?: HubChatStep[] }
+      { sessionId: number; steps?: HubChatStep[]; graphEntities?: string[]; conflictSummary?: string }
     >('/api/app/assistant/ask/stream', payload, callbacks);
+  },
+
+  async getKnowledgeGraph(params?: {
+    q?: string;
+    sourceApp?: string;
+    focusDocId?: number | null;
+  }): Promise<{ graph: EnterpriseKnowledgeGraph }> {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set('q', params.q);
+    if (params?.sourceApp && params.sourceApp !== 'all') sp.set('sourceApp', params.sourceApp);
+    if (params?.focusDocId) sp.set('focusDocId', String(params.focusDocId));
+    const qs = sp.toString();
+    const res = await authFetch(`/api/app/knowledge-graph${qs ? `?${qs}` : ''}`);
+    return parseJson(res);
   },
 
   async getPrompts(): Promise<{ prompts: HubPrompt[] }> {

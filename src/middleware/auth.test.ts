@@ -12,21 +12,21 @@ registerSessionSecretResolver(async () => 'test-auth-middleware-secret');
 test('verifyBearerToken accepts a valid persona token', async () => {
   await ensureSessionSigningSecret();
   const issued = signPersonaTokenWithExpiry({
-    uid: 'seed-workspace-admin',
-    email: 'alex.morgan@1cloudhub.com',
-    fullName: 'Alex Morgan',
+    uid: 'org-balajee-chandrasekar',
+    email: 'balajee.chandrasekar@1cloudhub.com',
+    fullName: 'Balajee Chandrasekar',
     role: 'admin',
   });
 
   const payload = await verifyBearerToken(issued.token);
-  assert.equal(payload.uid, 'seed-workspace-admin');
-  assert.equal(payload.name, 'Alex Morgan');
+  assert.equal(payload.uid, 'org-balajee-chandrasekar');
+  assert.equal(payload.name, 'Balajee Chandrasekar');
   assert.equal(payload.role, 'admin');
 });
 
 test('verifyBearerToken rejects HS256 JWTs missing a Firebase kid header with TOKEN_INVALID', async () => {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ uid: 'seed-workspace-admin', role: 'admin' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ uid: 'org-balajee-chandrasekar', role: 'admin' })).toString('base64url');
   const forged = `${header}.${body}.bad-signature`;
 
   await assert.rejects(

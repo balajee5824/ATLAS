@@ -28,6 +28,7 @@ import {
 } from '../../utils/taxonomy';
 import {
   type BatchUploadItemStatus,
+  createUploadIdempotencyKey,
   deriveTitleFromFileName,
   inferDocTypeFromExtension,
   runWithConcurrency,
@@ -47,6 +48,7 @@ interface DocumentUploadProps {
 
 interface BatchUploadItem {
   id: string;
+  idempotencyKey: string;
   file: File;
   title: string;
   ext: string;
@@ -85,14 +87,15 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   // Single-file or text-only metadata fields
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
+  const contentEditedManuallyRef = useRef(false);
   const [taxonomySlug, setTaxonomySlug] = useState<string>(defaultTax.slug);
   const [subcategory, setSubcategory] = useState<string>(defaultTax.subcategories[0]);
   const [serviceLine, setServiceLine] = useState<string>('Migration');
-  const [industry, setIndustry] = useState<string>('Banking & Finance');
+  const [industry, setIndustry] = useState<string>('Cross-Industry');
   const [country, setCountry] = useState<string>('Global');
   const [dealStage, setDealStage] = useState<string>('Discovery');
-  const [ownerName, setOwnerName] = useState<string>('Elena Vance');
-  const [approverName, setApproverName] = useState<string>('Mei Lin Tan');
+  const [ownerName, setOwnerName] = useState<string>('Ajay Samuel A');
+  const [approverName, setApproverName] = useState<string>('Geraldine Viji Cruz Xavio');
   const [accessLevel, setAccessLevel] = useState<'public' | 'department' | 'private' | 'restricted'>('public');
   const [allowedDepartments, setAllowedDepartments] = useState<string[]>([defaultTax.defaultOwnerTeam]);
   const [tags, setTags] = useState('');
@@ -105,6 +108,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // Text-only upload result state (when uploading pasted text without files)
+  const [textIdempotencyKey, setTextIdempotencyKey] = useState<string>(() => createUploadIdempotencyKey());
   const [textOnlyDoc, setTextOnlyDoc] = useState<HubDocument | null>(null);
   const [textOnlyDuplicate, setTextOnlyDuplicate] = useState<{
     duplicateOfId: number;
@@ -138,6 +142,20 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
+  const snapshotFileInMemory = async (raw: File): Promise<{ file: File; buffer: ArrayBuffer | null }> => {
+    try {
+      const buf = await raw.arrayBuffer();
+      const memFile = new File([buf], raw.name, {
+        type: raw.type || 'application/octet-stream',
+        lastModified: raw.lastModified || Date.now(),
+      });
+      (memFile as unknown as { _freshBuffer?: ArrayBuffer })._freshBuffer = buf;
+      return { file: memFile, buffer: buf };
+    } catch {
+      return { file: raw, buffer: null };
+    }
+  };
+
   const addFilesToBatch = async (incoming: FileList | File[]) => {
     const pickedList = Array.from(incoming);
     if (pickedList.length === 0) return;
@@ -148,19 +166,26 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
 
     const nextItems: BatchUploadItem[] = [];
     for (let i = 0; i < pickedList.length; i++) {
-      const f = pickedList[i];
-      const validation = validateUploadFile({ name: f.name, size: f.size });
-      const derivedTitle = deriveTitleFromFileName(f.name);
+      const rawFile = pickedList[i];
+      const validation = validateUploadFile({ name: rawFile.name, size: rawFile.size });
+      const derivedTitle = deriveTitleFromFileName(rawFile.name);
+      // Snapshot bytes into RAM immediately so OS/Word/OneDrive file locks or timestamps
+      // never cause Chromium net::ERR_UPLOAD_FILE_CHANGED during initial upload or retry.
+      const { file: stableFile } = validation.valid
+        ? await snapshotFileInMemory(rawFile)
+        : { file: rawFile };
+
       nextItems.push({
         id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
-        file: f,
+        idempotencyKey: createUploadIdempotencyKey(),
+        file: stableFile,
         title: derivedTitle,
         ext: validation.ext || 'file',
         valid: validation.valid,
         status: validation.valid ? 'queued' : 'failed',
         percent: 0,
         loaded: 0,
-        total: f.size,
+        total: stableFile.size,
         errorMessage: validation.error,
       });
     }
@@ -190,18 +215,24 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
       return [...prev, ...uniqueNew];
     });
 
-    // If single valid file selected initially, opportunistically prefill text preview
-    if (batchItems.length === 0 && nextItems.length === 1 && nextItems[0].valid) {
+    // In local previewMode (no server extraction), pre-parse single files for browser preview.
+    // In authenticated mode, the server performs authoritative full extraction on upload,
+    // avoiding huge redundant text fields in multipart FormData.
+    if (
+      previewMode &&
+      batchItems.length === 0 &&
+      nextItems.length === 1 &&
+      nextItems[0].valid
+    ) {
       const single = nextItems[0].file;
       try {
-        const buf = await single.arrayBuffer();
-        (single as unknown as { _freshBuffer?: ArrayBuffer })._freshBuffer = buf;
-        const freshFile = new File([buf], single.name, { type: single.type });
-        const parsed = await parseUploadedFileContent(freshFile);
-        if (parsed.content) setContent(parsed.content);
+        const parsed = await parseUploadedFileContent(single);
+        if (parsed.content && !contentEditedManuallyRef.current) {
+          setContent(parsed.content);
+        }
         if (parsed.title) setTitle(parsed.title);
       } catch {
-        // server-side extraction will handle full text on upload
+        // server-side or upload-time extraction will handle full text
       }
     }
   };
@@ -219,9 +250,11 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
     setBatchItems([]);
     setTitle('');
     setContent('');
+    contentEditedManuallyRef.current = false;
     setError(null);
     setTextOnlyDoc(null);
     setTextOnlyDuplicate(null);
+    setTextIdempotencyKey(createUploadIdempotencyKey());
   };
 
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -257,17 +290,17 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
     const nextSub = nextTax?.subcategories[0] ?? '';
     setSubcategory(nextSub);
     const rule = getRequiredOwnershipModel(nextSlug, nextSub);
-    if (rule.ownerTeam === 'Legal') setOwnerName('Priya Nair');
-    else if (rule.ownerTeam === 'Finance') setOwnerName('Sarah Patel');
-    else setOwnerName('Elena Vance');
+    if (rule.ownerTeam === 'Legal') setOwnerName('Iyda Mol');
+    else if (rule.ownerTeam === 'Finance') setOwnerName('Sivakumar Kalyanaraman');
+    else setOwnerName('Ajay Samuel A');
   };
 
   const handleSubcategoryChange = (nextSub: string) => {
     setSubcategory(nextSub);
     const rule = getRequiredOwnershipModel(taxonomySlug, nextSub);
-    if (rule.ownerTeam === 'Legal') setOwnerName('Priya Nair');
-    else if (rule.ownerTeam === 'Finance') setOwnerName('Sarah Patel');
-    else setOwnerName('Elena Vance');
+    if (rule.ownerTeam === 'Legal') setOwnerName('Iyda Mol');
+    else if (rule.ownerTeam === 'Finance') setOwnerName('Sivakumar Kalyanaraman');
+    else setOwnerName('Ajay Samuel A');
   };
 
   const uploadSingleItem = async (item: BatchUploadItem, useSingleFormOverrides: boolean) => {
@@ -335,7 +368,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           ownerTeam: ownershipRule.ownerTeam,
           reviewerName: ownershipRule.reviewerTeam,
           reviewerTeam: ownershipRule.reviewerTeam,
-          approverName: approverName.trim() || 'Mei Lin Tan',
+          approverName: approverName.trim() || 'Geraldine Viji Cruz Xavio',
           status: submitForReview ? 'in_review' : 'draft',
           accessLevel,
           allowedDepartments:
@@ -376,10 +409,16 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         };
       } else {
         const matchedCat = categories.find((c) => c.slug === taxonomySlug);
+        const cachedBuf = (item.file as unknown as { _freshBuffer?: ArrayBuffer })._freshBuffer;
+        let uploadFile = item.file;
+        if (!cachedBuf) {
+          const snapped = await snapshotFileInMemory(item.file);
+          uploadFile = snapped.file;
+        }
         const fd = new FormData();
-        fd.append('file', item.file);
+        fd.append('file', uploadFile);
         fd.append('title', effectiveTitle);
-        if (useSingleFormOverrides && content.trim()) {
+        if (useSingleFormOverrides && contentEditedManuallyRef.current && content.trim()) {
           fd.append('content', content.trim());
         }
         fd.append('folder', `/${activeTax.name}/${subcategory || 'General'}`);
@@ -393,7 +432,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         fd.append('docType', inferredDocType);
         fd.append('ownerName', ownerName.trim());
         fd.append('reviewerName', ownershipRule.reviewerTeam);
-        fd.append('approverName', approverName.trim() || 'Mei Lin Tan');
+        fd.append('approverName', approverName.trim() || 'Geraldine Viji Cruz Xavio');
         fd.append('accessLevel', accessLevel);
         fd.append(
           'allowedDepartments',
@@ -406,6 +445,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         if (tags.trim()) fd.append('tags', tags.trim());
         fd.append('autoClassify', String(autoClassify));
         fd.append('submitForReview', String(submitForReview));
+        fd.append('idempotencyKey', item.idempotencyKey);
 
         const res = await hubApi.uploadDocument(fd, {
           onProgress: (evt: UploadProgressEvent) => {
@@ -417,15 +457,19 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
             });
           },
         });
+        if (!res?.document || typeof res.document.id !== 'number') {
+          throw new Error('Upload completed without a valid document record. Please retry.');
+        }
         created = res.document;
         duplicate = res.duplicate;
-        fileBuffer = fileBuffer || (await item.file.arrayBuffer().catch(() => null));
       }
 
       if (previewMode) {
         await saveDemoDocument(created, fileBuffer ? fileBuffer.slice(0) : null, parsedMeta).catch(() => {});
       }
-      onUploaded(created);
+      if (created && typeof created.id === 'number') {
+        onUploaded(created);
+      }
 
       updateBatchItem(item.id, {
         status: 'done',
@@ -525,7 +569,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           ownerTeam: ownershipRule.ownerTeam,
           reviewerName: ownershipRule.reviewerTeam,
           reviewerTeam: ownershipRule.reviewerTeam,
-          approverName: approverName.trim() || 'Mei Lin Tan',
+          approverName: approverName.trim() || 'Geraldine Viji Cruz Xavio',
           status: submitForReview ? 'in_review' : 'draft',
           accessLevel,
           allowedDepartments:
@@ -569,7 +613,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         fd.append('docType', 'document');
         fd.append('ownerName', ownerName.trim());
         fd.append('reviewerName', ownershipRule.reviewerTeam);
-        fd.append('approverName', approverName.trim() || 'Mei Lin Tan');
+        fd.append('approverName', approverName.trim() || 'Geraldine Viji Cruz Xavio');
         fd.append('accessLevel', accessLevel);
         fd.append(
           'allowedDepartments',
@@ -582,6 +626,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         if (tags.trim()) fd.append('tags', tags.trim());
         fd.append('autoClassify', String(autoClassify));
         fd.append('submitForReview', String(submitForReview));
+        fd.append('idempotencyKey', textIdempotencyKey);
 
         const res = await hubApi.uploadDocument(fd, {
           onProgress: (evt) => {
@@ -591,16 +636,22 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
             });
           },
         });
+        if (!res?.document || typeof res.document.id !== 'number') {
+          throw new Error('Upload completed without a valid document record. Please retry.');
+        }
         created = res.document;
         if (res.duplicate) setTextOnlyDuplicate(res.duplicate);
       }
 
       setTextOnlyProgress({ phase: 'idle', percent: 100 });
       setTextOnlyDoc(created);
+      setTextIdempotencyKey(createUploadIdempotencyKey());
       if (previewMode) {
         await saveDemoDocument(created, null, {}).catch(() => {});
       }
-      onUploaded(created);
+      if (created && typeof created.id === 'number') {
+        onUploaded(created);
+      }
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : 'Document upload failed.';
       setTextOnlyProgress({ phase: 'error', percent: 0, errorMessage: msg });
@@ -681,7 +732,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           Upload Governed Knowledge Assets
         </h1>
         <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-          Upload one or multiple files at once (PPTX, DOCX, XLSX, PDF, Markdown, TXT). New uploads enter as Draft or In Review — never published until formal approval completes, with a mandatory 90-day quarterly review cycle.
+          Upload one or multiple files at once (PPTX/PPT, DOCX/DOC, XLSX/XLS/CSV, PDF, Markdown, TXT, JSON, PNG/JPG/WEBP). New uploads enter as Draft or In Review — never published until formal approval completes, with a mandatory 90-day quarterly review cycle.
         </p>
         {previewMode && (
           <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#EEF0FF] border border-[#5B5BF5]/25 flex flex-wrap items-center justify-between gap-2 text-xs text-[#3B3BC4]">
@@ -859,7 +910,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="block text-xs font-medium text-neutral-700">
-              Attach Files (PPTX, PDF, DOCX, XLSX, Markdown, TXT — up to 25 MB each · Multi-file supported)
+              Attach Files (PPTX/PPT, PDF, DOCX/DOC, XLSX/XLS/CSV, Markdown, TXT, JSON, Images — up to 25 MB each · Multi-file supported)
             </label>
             {hasFiles && (
               <div className="flex items-center gap-2">
@@ -884,7 +935,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
                   ref={addMoreInputRef}
                   type="file"
                   multiple
-                  accept=".docx,.pdf,.pptx,.ppt,.xlsx,.xls,.md,.txt"
+                  accept=".docx,.doc,.pdf,.pptx,.ppt,.xlsx,.xls,.csv,.md,.txt,.json,.png,.jpg,.jpeg,.webp"
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files) void addFilesToBatch(e.target.files);
@@ -924,14 +975,14 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
                 : 'Drag and drop one or multiple files here, or click to browse'}
             </span>
             <span className="text-[11px] text-slate-500 mt-1">
-              Supports .docx, .pdf, .pptx, .xlsx, .md, .txt · Up to 25 MB per file · Uploads up to {UPLOAD_CONCURRENCY} files concurrently
+              Supports .docx, .doc, .pdf, .pptx, .ppt, .xlsx, .xls, .csv, .md, .txt, .json &amp; images · Up to 25 MB per file · Uploads up to {UPLOAD_CONCURRENCY} files concurrently
             </span>
             <input
               ref={fileInputRef}
               type="file"
               multiple
               aria-label="Select files to upload"
-              accept=".docx,.pdf,.pptx,.ppt,.xlsx,.xls,.md,.txt"
+              accept=".docx,.doc,.pdf,.pptx,.ppt,.xlsx,.xls,.csv,.md,.txt,.json,.png,.jpg,.jpeg,.webp"
               className="absolute inset-0 opacity-0 cursor-pointer"
               onChange={(e) => {
                 if (e.target.files) void addFilesToBatch(e.target.files);
@@ -1174,7 +1225,10 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
               <textarea
                 rows={4}
                 value={content}
-                onChange={(e) => setContent(e.target.value)}
+                onChange={(e) => {
+                  contentEditedManuallyRef.current = e.target.value.trim().length > 0;
+                  setContent(e.target.value);
+                }}
                 placeholder="Paste pitch deck overview, case study metrics, NDA clause summary, or leave blank when uploading files..."
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#f4f2f1] border border-black/10 text-sm text-black focus:outline-none focus:bg-white focus:border-black"
               />
