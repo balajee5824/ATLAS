@@ -1,6 +1,6 @@
 {
-  "name": "Identia",
-  "description": "The identity intelligence platform for high-growth markets. Verify and resolve customers across LATAM, SEA, MENA and Africa with deterministic, explainable data.",
+  "name": "1CH ATLAS",
+  "description": "1CloudHub's internal enterprise knowledge management and unified search platform connecting Outlook, SharePoint, OneDrive, Teams, Slack, Jira, and Confluence.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

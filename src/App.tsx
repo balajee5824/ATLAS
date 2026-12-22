@@ -12,7 +12,6 @@ import { GraphIntelligence } from './components/GraphIntelligence';
 import { Capabilities } from './components/Capabilities';
 import { UseCases } from './components/UseCases';
 import { Footer } from './components/Footer';
-import { CookieBanner } from './components/CookieBanner';
 import { ContactModal } from './components/ContactModal';
 import { ErrorBoundary } from './hub/components/ErrorBoundary';
 import type { HubScreen } from './hub/types';
@@ -72,7 +71,6 @@ export default function App() {
   const [initialPreview, setInitialPreview] = useState<boolean>(initial.preview);
   const [loaderComplete, setLoaderComplete] = useState(initial.view === 'app');
   const [contactOpen, setContactOpen] = useState(false);
-  const [cookiePrefsOpen, setCookiePrefsOpen] = useState(false);
 
   const openWorkspace = (targetScreen: HubScreen = 'home', preview = false) => {
     setInitialScreen(targetScreen);
@@ -85,6 +83,7 @@ export default function App() {
     const lower = title.toLowerCase();
     if (lower.includes('search')) openWorkspace('search');
     else if (lower.includes('assistant')) openWorkspace('assistant');
+    else if (lower.includes('deck') || lower.includes('assemble')) openWorkspace('deck-compiler');
     else if (lower.includes('connector')) openWorkspace('connectors');
     else if (lower.includes('governance')) openWorkspace('governance');
     else openWorkspace('library');
@@ -125,6 +124,7 @@ export default function App() {
       <Navbar
         onOpenContact={() => setContactOpen(true)}
         onOpenDemo={() => openWorkspace('home')}
+        onSelectModule={(screen) => openWorkspace(screen)}
       />
 
       {/* Main Content Area */}
@@ -149,14 +149,9 @@ export default function App() {
       <Footer
         onOpenContact={() => setContactOpen(true)}
         onOpenDemo={() => openWorkspace('home')}
-        onOpenCookiePrefs={() => setCookiePrefsOpen(true)}
       />
 
-      {/* Interactive Modals and Cookie Consent */}
-      <CookieBanner
-        forceOpen={cookiePrefsOpen}
-        onClose={() => setCookiePrefsOpen(false)}
-      />
+      {/* IT Support Modal */}
       <ContactModal
         isOpen={contactOpen}
         onClose={() => setContactOpen(false)}

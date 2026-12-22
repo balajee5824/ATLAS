@@ -6,7 +6,7 @@ import multer from 'multer';
 import jwt from 'jsonwebtoken';
 import { createServer as createViteServer } from 'vite';
 import { and, desc, eq, ilike, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
-import { db } from './src/db/index.ts';
+import { db, isTransientPgConnectionError } from './src/db/index.ts';
 import {
   approvalActions,
   assembledDecks,
@@ -1234,7 +1234,7 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https: wss: ws:;",
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.prod.website-files.com; img-src 'self' data: blob: https:; media-src 'self' https: blob: data:; connect-src 'self' https: wss: ws:;",
     );
     if (isHttpsRequest(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -1464,6 +1464,11 @@ async function startServer() {
         isDemoAdmin: true,
       });
     } catch (error) {
+      if (isTransientPgConnectionError(error)) {
+        console.warn('Demo Admin login hit transient DB wake-up timeout:', error instanceof Error ? error.message : String(error));
+        res.status(503).json({ error: 'Database is waking up — please retry signing in.' });
+        return;
+      }
       console.error('Demo Admin login failed:', error);
       res.status(500).json({ error: 'Unable to complete Demo Admin login.' });
     }
@@ -1562,6 +1567,11 @@ async function startServer() {
       if (error instanceof AccountStatusError) {
         clearRefreshSessionCookie(req, res);
         res.status(error.httpStatus).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (isTransientPgConnectionError(error)) {
+        console.warn('Persona login hit transient DB wake-up timeout:', error instanceof Error ? error.message : String(error));
+        res.status(503).json({ error: 'Database is waking up — please retry signing in.' });
         return;
       }
       console.error('Persona login failed:', error);
@@ -2276,8 +2286,9 @@ async function startServer() {
 
       const accessibleDocs = allDocs
         .filter((d) => canUserAccessDocument(dbUser, d))
-        .map(({ embedding: _emb, ...rest }) => ({
+        .map(({ embedding: _emb, content: _content, ...rest }) => ({
           ...rest,
+          content: '',
           isOutdated:
             rest.status === 'archived'
               ? false
@@ -2453,8 +2464,9 @@ async function startServer() {
       const allDocs = await db.select().from(documents).orderBy(desc(documents.updatedAt));
       const accessible = allDocs
         .filter((d) => canUserAccessDocument(dbUser, d))
-        .map(({ embedding: _emb, ...rest }) => ({
+        .map(({ embedding: _emb, content: _content, ...rest }) => ({
           ...rest,
+          content: '',
           isOutdated:
             rest.status === 'archived'
               ? false
@@ -8318,8 +8330,9 @@ async function startServer() {
       }
 
       res.json({
-        results: ranked.map(({ embedding: _emb, ...rest }) => ({
+        results: ranked.map(({ embedding: _emb, content: _content, ...rest }) => ({
           ...rest,
+          content: '',
           isOutdated: rest.isOutdated || isDocumentOutdated(rest.nextReviewDate),
         })),
         latencyMs: retrievalMs,
@@ -9933,8 +9946,9 @@ async function startServer() {
 
       const accessible = allDocs
         .filter((d) => canUserAccessDocument(dbUser, d))
-        .map(({ embedding: _emb, ...rest }) => ({
+        .map(({ embedding: _emb, content: _content, ...rest }) => ({
           ...rest,
+          content: '',
           isOutdated: rest.isOutdated || isDocumentOutdated(rest.nextReviewDate),
         }));
 
@@ -9942,7 +9956,9 @@ async function startServer() {
       res.json({
         documents: accessible,
         approvalActions: actions,
-        documentVersions: versions.filter((v) => accessibleIds.has(v.documentId)),
+        documentVersions: versions
+          .filter((v) => accessibleIds.has(v.documentId))
+          .map(({ content: _verContent, ...rest }) => ({ ...rest, content: '' })),
         notifications: notifs,
       });
     } catch (error) {

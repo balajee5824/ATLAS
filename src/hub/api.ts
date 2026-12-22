@@ -355,15 +355,21 @@ export const hubApi = {
     user: HubUser;
     isDemoAdmin?: boolean;
   }> {
-    const res = await fetch('/api/auth/demo-admin-login', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': '1CH-Atlas',
-      },
-      body: JSON.stringify(payload),
-    });
+    const doPost = () =>
+      fetch('/api/auth/demo-admin-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': '1CH-Atlas',
+        },
+        body: JSON.stringify(payload),
+      });
+    let res = await doPost();
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      await new Promise((r) => setTimeout(r, 1500));
+      res = await doPost();
+    }
     return parseJson(res);
   },
 
@@ -377,15 +383,21 @@ export const hubApi = {
     email?: string;
     password: string;
   }): Promise<{ token: string; refreshToken?: string; expiresAt?: number; user: HubUser }> {
-    const res = await fetch('/api/auth/persona-login', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': '1CH-Atlas',
-      },
-      body: JSON.stringify(payload),
-    });
+    const doPost = () =>
+      fetch('/api/auth/persona-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': '1CH-Atlas',
+        },
+        body: JSON.stringify(payload),
+      });
+    let res = await doPost();
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      await new Promise((r) => setTimeout(r, 1500));
+      res = await doPost();
+    }
     return parseJson(res);
   },
 

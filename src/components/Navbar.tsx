@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AtlasFullLogo } from '../hub/components/GleanBrand';
+import type { HubScreen } from '../hub/types';
 
 interface NavbarProps {
   onOpenContact: () => void;
   onOpenDemo: () => void;
+  onSelectModule?: (screen: HubScreen) => void;
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => {
+export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo, onSelectModule }) => {
   const [activeDropdown, setActiveDropdown] = useState<'use-cases' | 'resources' | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -76,6 +78,16 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
   const toggleDropdown = (menu: 'use-cases' | 'resources') => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
     setActiveDropdown((prev) => (prev === menu ? null : menu));
+  };
+
+  const launchModule = (screen: HubScreen) => {
+    setActiveDropdown(null);
+    setMobileMenuOpen(false);
+    if (onSelectModule) {
+      onSelectModule(screen);
+    } else {
+      onOpenDemo();
+    }
   };
 
   return (
@@ -155,11 +167,11 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
               {/* Modules Mega Menu */}
               {activeDropdown === 'use-cases' && (
                 <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-[min(720px,calc(100vw-2rem))] bg-white rounded-2xl shadow-xl border border-[#4FC3E8]/25 p-6 z-50 text-black">
-                  <div className="grid grid-cols-2 gap-4">
-                    <a
-                      href="#use-cases"
-                      onClick={() => setActiveDropdown(null)}
-                      className="group p-3 rounded-xl hover:bg-[#4FC3E8]/8 transition-colors flex items-start gap-3"
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => launchModule('search')}
+                      className="group p-3 rounded-xl hover:bg-[#4FC3E8]/8 transition-colors flex items-start gap-3 text-left cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-lg bg-[#4FC3E8]/15 text-[#0284C7] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                         <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -169,14 +181,14 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
                       </div>
                       <div>
                         <div className="font-medium text-sm text-black">AI Enterprise Search</div>
-                        <div className="text-xs text-neutral-500 mt-0.5">Unified semantic search across every app and document.</div>
+                        <div className="text-xs text-neutral-500 mt-0.5">Unified semantic search across every connected tool and file.</div>
                       </div>
-                    </a>
+                    </button>
 
-                    <a
-                      href="#use-cases"
-                      onClick={() => setActiveDropdown(null)}
-                      className="group p-3 rounded-xl hover:bg-[#F7941E]/8 transition-colors flex items-start gap-3"
+                    <button
+                      type="button"
+                      onClick={() => launchModule('assistant')}
+                      className="group p-3 rounded-xl hover:bg-[#F7941E]/8 transition-colors flex items-start gap-3 text-left cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-lg bg-[#F7941E]/15 text-[#D97706] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                         <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -191,12 +203,30 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
                         <div className="font-medium text-sm text-black">AI Knowledge Assistant</div>
                         <div className="text-xs text-neutral-500 mt-0.5">Cited answers grounded strictly in approved company records.</div>
                       </div>
-                    </a>
+                    </button>
 
-                    <a
-                      href="#use-cases"
-                      onClick={() => setActiveDropdown(null)}
-                      className="group p-3 rounded-xl hover:bg-[#7AC143]/10 transition-colors flex items-start gap-3"
+                    <button
+                      type="button"
+                      onClick={() => launchModule('deck-compiler')}
+                      className="group p-3 rounded-xl hover:bg-[#0284C7]/8 transition-colors flex items-start gap-3 text-left cursor-pointer"
+                    >
+                      <div className="w-9 h-9 rounded-lg bg-[#0284C7]/12 text-[#0284C7] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                        <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                          <rect x="2" y="3" width="20" height="14" rx="2" />
+                          <line x1="8" y1="21" x2="16" y2="21" />
+                          <line x1="12" y1="17" x2="12" y2="21" />
+                        </svg>
+                      </div>
+                      <div>
+                        <div className="font-medium text-sm text-black">Assemble Deck</div>
+                        <div className="text-xs text-neutral-500 mt-0.5">Compile client-ready presentations from approved slides and PDFs.</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => launchModule('connectors')}
+                      className="group p-3 rounded-xl hover:bg-[#7AC143]/10 transition-colors flex items-start gap-3 text-left cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-lg bg-[#7AC143]/15 text-[#4E8B22] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                         <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -209,14 +239,14 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
                       </div>
                       <div>
                         <div className="font-medium text-sm text-black">Connectors & Integrations</div>
-                        <div className="text-xs text-neutral-500 mt-0.5">Sync SharePoint, Teams, Slack, Google Drive, Gmail, and Confluence.</div>
+                        <div className="text-xs text-neutral-500 mt-0.5">Sync Outlook, SharePoint, OneDrive, Teams, Slack, Jira, and Confluence.</div>
                       </div>
-                    </a>
+                    </button>
 
-                    <a
-                      href="#use-cases"
-                      onClick={() => setActiveDropdown(null)}
-                      className="group p-3 rounded-xl hover:bg-[#B5842E]/10 transition-colors flex items-start gap-3"
+                    <button
+                      type="button"
+                      onClick={() => launchModule('governance')}
+                      className="group p-3 rounded-xl hover:bg-[#B5842E]/10 transition-colors flex items-start gap-3 text-left cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-lg bg-[#B5842E]/15 text-[#8F651D] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                         <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -227,25 +257,24 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
                         <div className="font-medium text-sm text-black">Content Governance</div>
                         <div className="text-xs text-neutral-500 mt-0.5">Structured Draft-to-Publish approvals, versions, and review cycles.</div>
                       </div>
-                    </a>
+                    </button>
 
-                    <a
-                      href="#use-cases"
-                      onClick={() => setActiveDropdown(null)}
-                      className="group p-3 rounded-xl hover:bg-[#4FC3E8]/8 transition-colors flex items-start gap-3 col-span-2"
+                    <button
+                      type="button"
+                      onClick={() => launchModule('library')}
+                      className="group p-3 rounded-xl hover:bg-[#4FC3E8]/8 transition-colors flex items-start gap-3 text-left cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-lg bg-[#4FC3E8]/15 text-[#0284C7] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                         <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-                          <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                          <circle cx="8.5" cy="7" r="4" />
-                          <polyline points="17 11 19 13 23 9" />
+                          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
                         </svg>
                       </div>
                       <div>
-                        <div className="font-medium text-sm text-black">Knowledge Library & Analytics</div>
-                        <div className="text-xs text-neutral-500 mt-0.5">Central repository with AI auto-tagging, RBAC permissions, and search gap insights.</div>
+                        <div className="font-medium text-sm text-black">Knowledge Library</div>
+                        <div className="text-xs text-neutral-500 mt-0.5">Central repository with AI auto-tagging, RBAC permissions, and audit history.</div>
                       </div>
-                    </a>
+                    </button>
                   </div>
 
                   {/* Dropdown footer bar */}
@@ -319,10 +348,10 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
                       className="w-full text-left p-2.5 rounded-xl hover:bg-[#7AC143]/12 transition-colors block cursor-pointer"
                     >
                       <div className="font-medium text-sm text-[#0284C7] flex items-center justify-between">
-                        <span>Launch Workspace</span>
+                        <span>Sign in to 1CH ATLAS</span>
                         <span className="text-xs">↗</span>
                       </div>
-                      <div className="text-xs text-neutral-500">Sign in to the live 1CH ATLAS application</div>
+                      <div className="text-xs text-neutral-500">Access the internal 1CloudHub workspace</div>
                     </button>
                   </div>
                 </div>
@@ -333,28 +362,30 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
           {/* Action buttons matching merged chamfered pair */}
           <div className="flex items-center shrink-0">
             <button
+              type="button"
               onClick={onOpenDemo}
-              className={`sm:btn-merge-right rounded-full sm:rounded-none px-3.5 py-2 sm:pl-4 sm:pr-5 text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              className={`sm:btn-merge-right rounded-full sm:rounded-none px-3.5 py-2 sm:pl-4 sm:pr-5 text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 darkNav
                   ? 'bg-[#4FC3E8]/20 text-[#4FC3E8] hover:bg-[#4FC3E8]/30'
                   : 'bg-[#DFF4FC] text-[#0369A1] hover:bg-[#C7EBFA]'
               }`}
             >
-              <span>Open App</span>
+              <span>Sign in</span>
               <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" className="shrink-0">
                 <path d="M3.63003 4.28823C3.63003 3.92583 3.92365 3.63228 4.28604 3.63223L11.6955 3.63223C11.8684 3.62821 12.0427 3.69091 12.1747 3.82281C12.2268 3.87496 12.2653 3.93556 12.2962 3.99821C12.3024 4.01075 12.3101 4.02252 12.3156 4.0355C12.349 4.11592 12.3666 4.20112 12.3667 4.28685L12.3667 11.7129C12.3665 12.0752 12.073 12.3689 11.7107 12.3689C11.3484 12.3688 11.0548 12.0751 11.0546 11.7129V6.92716C11.0546 6.53738 10.5834 6.34219 10.3078 6.6178L4.75007 12.1755C4.49379 12.4318 4.07828 12.4318 3.822 12.1755C3.56591 11.9192 3.56578 11.5037 3.822 11.2474L9.37833 5.6911C9.65394 5.41549 9.45874 4.94424 9.06897 4.94424L4.28604 4.94424C3.92374 4.94419 3.63019 4.6505 3.63003 4.28823Z" />
               </svg>
             </button>
 
             <button
+              type="button"
               onClick={onOpenContact}
-              className={`hidden sm:inline-flex btn-merge-left -ml-1 pl-5 pr-4 py-2 text-xs md:text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              className={`hidden sm:inline-flex btn-merge-left -ml-1 pl-5 pr-4 py-2 text-xs md:text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 darkNav
                   ? 'bg-[#F7941E] text-black hover:bg-[#FFA63D]'
                   : 'bg-[#F7941E] text-white hover:bg-[#DF7E0D]'
               }`}
             >
-              Contact us
+              IT Support
             </button>
 
             {/* Mobile / Tablet Hamburger Button (44x44 touch target) */}
@@ -393,21 +424,24 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
             <div>
               <div className="text-xs uppercase tracking-wider text-neutral-500 font-mono-identia mb-2">Modules</div>
               <div className="pl-2 space-y-2.5">
-                <a href="#use-cases" onClick={() => setMobileMenuOpen(false)} className="block text-sm text-neutral-800">
+                <button type="button" onClick={() => launchModule('search')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
                   AI Enterprise Search
-                </a>
-                <a href="#use-cases" onClick={() => setMobileMenuOpen(false)} className="block text-sm text-neutral-800">
+                </button>
+                <button type="button" onClick={() => launchModule('assistant')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
                   AI Knowledge Assistant
-                </a>
-                <a href="#use-cases" onClick={() => setMobileMenuOpen(false)} className="block text-sm text-neutral-800">
+                </button>
+                <button type="button" onClick={() => launchModule('deck-compiler')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
+                  Assemble Deck
+                </button>
+                <button type="button" onClick={() => launchModule('connectors')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
                   Connectors & Integrations
-                </a>
-                <a href="#use-cases" onClick={() => setMobileMenuOpen(false)} className="block text-sm text-neutral-800">
+                </button>
+                <button type="button" onClick={() => launchModule('governance')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
                   Content Governance
-                </a>
-                <a href="#use-cases" onClick={() => setMobileMenuOpen(false)} className="block text-sm text-neutral-800">
-                  Knowledge Library & Analytics
-                </a>
+                </button>
+                <button type="button" onClick={() => launchModule('library')} className="block w-full text-left text-sm text-neutral-800 cursor-pointer">
+                  Knowledge Library
+                </button>
               </div>
             </div>
             <a
@@ -420,22 +454,24 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenContact, onOpenDemo }) => 
 
             <div className="pt-4 flex flex-col gap-3">
               <button
+                type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
                   onOpenDemo();
                 }}
-                className="w-full py-3 rounded-full border border-black/20 text-center font-medium bg-white"
+                className="w-full py-3 rounded-full border border-black/20 text-center font-medium bg-white cursor-pointer"
               >
-                Open App ↗
+                Sign in to 1CH ATLAS ↗
               </button>
               <button
+                type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
                   onOpenContact();
                 }}
-                className="w-full py-3 rounded-full bg-black text-white text-center font-medium"
+                className="w-full py-3 rounded-full bg-black text-white text-center font-medium cursor-pointer"
               >
-                Contact us
+                IT Support
               </button>
             </div>
           </div>

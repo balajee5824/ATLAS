@@ -81,8 +81,21 @@ export function checkConnectorEnvConfigured(provider: string): boolean {
 }
 
 let seededChecked = false;
+let seedingInFlight: Promise<void> | null = null;
 
 export async function ensureDatabaseSeeded(): Promise<void> {
+  if (seededChecked) return;
+  if (seedingInFlight) return seedingInFlight;
+
+  seedingInFlight = runDatabaseSeed();
+  try {
+    await seedingInFlight;
+  } finally {
+    seedingInFlight = null;
+  }
+}
+
+async function runDatabaseSeed(): Promise<void> {
   if (seededChecked) return;
 
   // 0. Backfill legacy document_versions file metadata rows (schema managed via drizzle-kit push)

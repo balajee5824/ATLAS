@@ -1,4 +1,12 @@
 import React, { useState } from 'react';
+import {
+  BookOpen,
+  Bot,
+  Plug,
+  Presentation,
+  Search,
+  ShieldCheck,
+} from 'lucide-react';
 import { Reveal } from './Reveal';
 
 interface UseCasesProps {
@@ -12,32 +20,38 @@ export const UseCases: React.FC<UseCasesProps> = ({ onSelectUseCase }) => {
     {
       title: 'Internal AI Search',
       tagline: 'One search bar across every connected 1CloudHub tool.',
-      icon: 'https://cdn.prod.website-files.com/6afc73ce976e44926dda6e57/6afc73ce976e44926dda72af_6af3388b3b7cd2d576f71e13_Identity%2520Resolution.svg',
+      Icon: Search,
       detail: 'Combine natural-language semantic ranking with full-text search, highlighted passages, direct source links, and role-based permission filtering.',
     },
     {
       title: 'AI Knowledge Assistant',
       tagline: 'Grounded internal answers with inline citations and source verification.',
-      icon: 'https://cdn.prod.website-files.com/6afc73ce976e44926dda6e57/6afc73ce976e44926dda72b0_6af3388be39d40bb23f5b66f_Fraud%2520%2526%2520Risk%2520Intelligence.svg',
+      Icon: Bot,
       detail: 'Summarize lengthy documents and email threads, compare regional policies across 1CloudHub offices, and extract decisions from Teams and Slack conversations.',
     },
     {
       title: 'Centralized Knowledge Library',
       tagline: 'Upload, organize, and auto-classify approved 1CloudHub assets.',
-      icon: 'https://cdn.prod.website-files.com/6afc73ce976e44926dda6e57/6afc73ce976e44926dda72b1_6af3388c92e6983029290dbb_Agentic%2520Commerce%2520%2526%2520KYA.svg',
-      detail: 'Structured folders, internal taxonomy tags, AI metadata extraction, version history, duplicate detection, and department-level access controls.',
+      Icon: BookOpen,
+      detail: 'Structured A–F taxonomy folders, AI metadata extraction, inline document preview, version history, duplicate detection, and department-level access controls.',
+    },
+    {
+      title: 'Assemble Deck',
+      tagline: 'Compile client-ready PowerPoint decks from approved 1CloudHub slides.',
+      Icon: Presentation,
+      detail: 'Search verified slide libraries across offerings and industries, preview thumbnails, reorder slides, and export a cohesive branded PowerPoint deck in seconds.',
     },
     {
       title: 'Tool Connectors & Sync',
-      tagline: 'Synchronize Microsoft 365, Google Workspace, Slack, Jira, and Confluence.',
-      icon: 'https://cdn.prod.website-files.com/6afc73ce976e44926dda6e57/6afc73ce976e44926dda72b2_6af3388b2bb9edaeb0fe7925_Customer%2520Intelligence%2520%2526%2520Onboarding.svg',
+      tagline: 'Synchronize Outlook, SharePoint, OneDrive, Teams, Slack, Jira, and Confluence.',
+      Icon: Plug,
       detail: 'Sync approved sites, channels, folders, and mailboxes on a schedule with incremental indexing and preserved 1CloudHub source permissions.',
     },
     {
       title: 'Content Governance & Compliance',
       tagline: 'Draft → Review → Approval → Publish → Periodic Review.',
-      icon: 'https://cdn.prod.website-files.com/6afc73ce976e44926dda6e57/6afc73ce976e44926dda72b3_6af3388bd404a507db0fb8a8_Investigations%2520%2526%2520EDD.svg',
-      detail: 'Assign internal owners and approvers, track outdated content alerts, approve or request revisions, and maintain a complete internal audit trail.',
+      Icon: ShieldCheck,
+      detail: 'Assign internal owners and approvers, track freshness and review cycles, approve or request revisions, and maintain a complete internal audit trail.',
     },
   ];
 
@@ -45,32 +59,44 @@ export const UseCases: React.FC<UseCasesProps> = ({ onSelectUseCase }) => {
     {
       hoverBorder: 'border-[#4FC3E8]/60',
       hex: 'text-[#4FC3E8]/20 group-hover:text-[#4FC3E8]/35',
+      iconColor: 'text-[#0284C7]',
       learn: 'text-[#0284C7]',
       arrow: 'border-[#4FC3E8]/50 text-[#0284C7] group-hover:bg-[#0284C7] group-hover:border-[#0284C7] group-hover:text-white',
     },
     {
       hoverBorder: 'border-[#F7941E]/60',
       hex: 'text-[#F7941E]/20 group-hover:text-[#F7941E]/35',
+      iconColor: 'text-[#DF7E0D]',
       learn: 'text-[#DF7E0D]',
       arrow: 'border-[#F7941E]/50 text-[#DF7E0D] group-hover:bg-[#F7941E] group-hover:border-[#F7941E] group-hover:text-white',
     },
     {
       hoverBorder: 'border-[#7AC143]/60',
       hex: 'text-[#7AC143]/20 group-hover:text-[#7AC143]/35',
+      iconColor: 'text-[#4E8B22]',
       learn: 'text-[#4E8B22]',
       arrow: 'border-[#7AC143]/50 text-[#4E8B22] group-hover:bg-[#7AC143] group-hover:border-[#7AC143] group-hover:text-white',
     },
     {
       hoverBorder: 'border-[#B5842E]/60',
       hex: 'text-[#B5842E]/20 group-hover:text-[#B5842E]/35',
+      iconColor: 'text-[#8F651D]',
       learn: 'text-[#8F651D]',
       arrow: 'border-[#B5842E]/50 text-[#8F651D] group-hover:bg-[#B5842E] group-hover:border-[#B5842E] group-hover:text-white',
     },
     {
       hoverBorder: 'border-[#4FC3E8]/60',
       hex: 'text-[#4FC3E8]/20 group-hover:text-[#4FC3E8]/35',
+      iconColor: 'text-[#0284C7]',
       learn: 'text-[#0284C7]',
       arrow: 'border-[#4FC3E8]/50 text-[#0284C7] group-hover:bg-[#0284C7] group-hover:border-[#0284C7] group-hover:text-white',
+    },
+    {
+      hoverBorder: 'border-[#7AC143]/60',
+      hex: 'text-[#7AC143]/20 group-hover:text-[#7AC143]/35',
+      iconColor: 'text-[#4E8B22]',
+      learn: 'text-[#4E8B22]',
+      arrow: 'border-[#7AC143]/50 text-[#4E8B22] group-hover:bg-[#7AC143] group-hover:border-[#7AC143] group-hover:text-white',
     },
   ];
 
@@ -91,6 +117,7 @@ export const UseCases: React.FC<UseCasesProps> = ({ onSelectUseCase }) => {
         <div className="space-y-3">
           {cases.map((c, idx) => {
             const accent = rowAccents[idx % rowAccents.length];
+            const Icon = c.Icon;
             return (
               <Reveal key={c.title} delayMs={idx * 60} y={18}>
                 <button
@@ -121,11 +148,7 @@ export const UseCases: React.FC<UseCasesProps> = ({ onSelectUseCase }) => {
                             d="M17.03 3.22H30.97Q35.47 3.22 37.65 7.16L44.77 20.06Q46.95 24 44.77 27.94L37.65 40.84Q35.47 44.78 30.97 44.78H17.03Q12.53 44.78 10.35 40.84L3.23 27.94Q1.05 24 3.23 20.06L10.35 7.16Q12.53 3.22 17.03 3.22Z"
                           />
                         </svg>
-                        <img
-                          src={c.icon}
-                          alt=""
-                          className="relative z-10 w-6 h-6 object-contain"
-                        />
+                        <Icon className={`relative z-10 w-5 h-5 ${accent.iconColor}`} strokeWidth={1.75} />
                       </div>
 
                       <span className="text-xl md:text-2xl font-normal text-black">

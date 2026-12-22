@@ -1,10 +1,9 @@
 import React from 'react';
 import {
   ConfluenceLogo,
-  FigmaLogo,
-  GmailLogo,
-  GoogleDriveLogo,
   JiraLogo,
+  OneDriveLogo,
+  OutlookLogo,
   SharePointLogo,
   SlackLogo,
   TeamsLogo,
@@ -15,21 +14,20 @@ export const TrustedPartners: React.FC = () => {
     name: string;
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
+    { name: 'Microsoft Outlook', Icon: OutlookLogo },
     { name: 'Microsoft SharePoint', Icon: SharePointLogo },
-    { name: 'Slack', Icon: SlackLogo },
-    { name: 'Google Drive', Icon: GoogleDriveLogo },
-    { name: 'Gmail', Icon: GmailLogo },
-    { name: 'Confluence', Icon: ConfluenceLogo },
-    { name: 'Jira', Icon: JiraLogo },
+    { name: 'Microsoft OneDrive', Icon: OneDriveLogo },
     { name: 'Microsoft Teams', Icon: TeamsLogo },
-    { name: 'Figma', Icon: FigmaLogo },
+    { name: 'Slack', Icon: SlackLogo },
+    { name: 'Jira', Icon: JiraLogo },
+    { name: 'Confluence', Icon: ConfluenceLogo },
   ];
 
   const stats = [
-    { value: '11+', label1: 'Connected', label2: '1CloudHub tools', colorClass: 'text-[#0284C7]', barClass: 'bg-[#4FC3E8]' },
-    { value: '100%', label1: 'Permission-aware', label2: 'search index', colorClass: 'text-[#4E8B22]', barClass: 'bg-[#7AC143]' },
-    { value: '<250ms', label1: 'Semantic', label2: 'retrieval', colorClass: 'text-[#DF7E0D]', barClass: 'bg-[#F7941E]' },
-    { value: '5-Stage', label1: 'Document review', label2: 'lifecycle', colorClass: 'text-[#9A6E22]', barClass: 'bg-[#B5842E]' },
+    { value: '7', label1: 'Connected', label2: '1CloudHub tools', barClass: 'bg-[#4FC3E8]' },
+    { value: '100%', label1: 'Permission-aware', label2: 'search index', barClass: 'bg-[#7AC143]' },
+    { value: '<250ms', label1: 'Semantic', label2: 'retrieval', barClass: 'bg-[#F7941E]' },
+    { value: '5-Stage', label1: 'Document review', label2: 'lifecycle', barClass: 'bg-[#B5842E]' },
   ];
 
   return (
@@ -69,7 +67,7 @@ export const TrustedPartners: React.FC = () => {
                 className="flex flex-col justify-between py-2"
               >
                 <div className={`w-10 h-1 rounded-full mb-4 ${stat.barClass}`} />
-                <div className={`text-4xl md:text-5xl lg:text-6xl font-normal tracking-tight ${stat.colorClass}`}>
+                <div className="text-4xl md:text-5xl lg:text-6xl font-normal tracking-tight text-neutral-950 tabular-nums">
                   {stat.value}
                 </div>
                 <div className="mt-3 text-base md:text-lg text-neutral-600 font-normal leading-snug">

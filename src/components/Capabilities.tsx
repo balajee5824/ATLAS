@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { CheckCircle2, Sparkles } from 'lucide-react';
-import { GoogleDocsIcon, SharePointLogo } from '../hub/sourceMeta';
+import { SharePointLogo, WordDocIcon } from '../hub/sourceMeta';
 import { Reveal } from './Reveal';
 
 interface CapabilitiesProps {
@@ -76,7 +76,7 @@ const AiAssistantCardMockup: React.FC = () => (
         {/* Inline Citation Chips */}
         <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
           <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/55 border border-white/12 text-[10px] text-neutral-200 max-w-full">
-            <GoogleDocsIcon className="w-3 h-3 shrink-0" />
+            <WordDocIcon className="w-3 h-3 shrink-0" />
             <span className="truncate font-medium">1CloudHub Quarterly Goals Q4 2026 OKRs</span>
             <span className="text-[#9BE162] shrink-0">· Updated Today</span>
           </span>
@@ -98,13 +98,11 @@ export const Capabilities: React.FC<CapabilitiesProps> = () => {
       id: 'graph',
       title: 'Unified Internal Search',
       description:
-        'Search naturally across 1CloudHub’s SharePoint, Teams, Slack, Google Drive, Gmail, Jira, Confluence, and Knowledge Library with permission-aware ranking.',
+        'Search naturally across 1CloudHub’s Outlook, SharePoint, OneDrive, Teams, Slack, Jira, Confluence, and Knowledge Library with permission-aware ranking.',
       sources: [
         { src: '/videos/graph-intelligence.h264.mp4', type: 'video/mp4' },
         { src: '/videos/graph-intelligence.av1.mp4', type: 'video/mp4; codecs="av01.0.09M.10"' },
       ],
-      poster:
-        'https://cdn.prod.website-files.com/6ad09f50c697a8023a2fd3b1/6af193e7aeb146375c42bec4_identia-graph-intelligence-1920.webp',
     },
     {
       id: 'profile',
@@ -119,8 +117,6 @@ export const Capabilities: React.FC<CapabilitiesProps> = () => {
       description:
         'Maintain clear document ownership, Draft-to-Publish approvals, full version history, periodic review schedules, and complete internal audit trails.',
       sources: [{ src: '/videos/match-intelligence.mp4', type: 'video/mp4' }],
-      poster:
-        'https://cdn.prod.website-files.com/6ad09f50c697a8023a2fd3b1/6af320c53a54a437037f92b8_identia-match-intelligence-1014.webp',
     },
   ];
 

@@ -1,10 +1,26 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import {
+  ConfluenceLogo,
+  JiraLogo,
+  OneDriveLogo,
+  OutlookLogo,
   PowerPointDeckIcon,
   SharePointLogo,
+  SlackLogo,
+  TeamsLogo,
   WordDocIcon,
 } from '../hub/sourceMeta';
+
+const HERO_TOOL_ICONS = [
+  { label: 'Outlook', Icon: OutlookLogo },
+  { label: 'SharePoint', Icon: SharePointLogo },
+  { label: 'OneDrive', Icon: OneDriveLogo },
+  { label: 'Teams', Icon: TeamsLogo },
+  { label: 'Slack', Icon: SlackLogo },
+  { label: 'Jira', Icon: JiraLogo },
+  { label: 'Confluence', Icon: ConfluenceLogo },
+];
 
 interface HeroProps {
   onOpenContact: () => void;
@@ -257,13 +273,26 @@ export const Hero: React.FC<HeroProps> = ({ onOpenContact, loaderComplete }) => 
               transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)',
               transitionDelay: '140ms',
             }}
-            className={`max-w-[300px] sm:max-w-[330px] mt-auto pt-8 sm:pt-12 space-y-4 sm:space-y-5 transition-all duration-700 ${
+            className={`max-w-[320px] sm:max-w-[380px] mt-auto pt-8 sm:pt-12 space-y-4 sm:space-y-5 transition-all duration-700 ${
               loaderComplete ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-5'
             }`}
           >
             <p className="text-[14px] min-[380px]:text-[15px] sm:text-base md:text-[17px] text-black/85 leading-[1.4] font-normal">
-              Our internal platform bringing approved documents and knowledge from 1CloudHub&apos;s tools — Gmail, Drive, Slack, SharePoint, Jira, and Confluence — into one governed, searchable workspace.
+              Our internal platform that brings approved documents and knowledge from across 1CloudHub&apos;s tools — Outlook, SharePoint, OneDrive, Teams, Slack, Jira, and Confluence — into one governed, searchable workspace.
             </p>
+
+            <div className="flex flex-wrap items-center gap-2" aria-label="Connected 1CloudHub tools">
+              {HERO_TOOL_ICONS.map(({ label, Icon }) => (
+                <span
+                  key={label}
+                  title={label}
+                  aria-label={label}
+                  className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-white/85 backdrop-blur-md border border-black/10 shadow-[0_4px_12px_rgba(15,23,42,0.08)]"
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                </span>
+              ))}
+            </div>
 
             <div>
               <button

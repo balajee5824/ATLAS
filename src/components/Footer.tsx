@@ -4,7 +4,7 @@ import { Chip } from './Chip';
 interface FooterProps {
   onOpenContact: () => void;
   onOpenDemo: () => void;
-  onOpenCookiePrefs: () => void;
+  onOpenCookiePrefs?: () => void;
 }
 
 /* Official Identia Figma CTA gradient texture (blurred layers) animated by the WebGL shader */
@@ -51,7 +51,7 @@ void main(){
   gl_FragColor=vec4(col*k+g*.008*a,a*k);
 }`;
 
-export const Footer: React.FC<FooterProps> = ({ onOpenContact, onOpenDemo, onOpenCookiePrefs }) => {
+export const Footer: React.FC<FooterProps> = ({ onOpenContact, onOpenDemo }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const footerRef = useRef<HTMLElement>(null);
 
@@ -319,16 +319,18 @@ export const Footer: React.FC<FooterProps> = ({ onOpenContact, onOpenDemo, onOpe
 
               <div className="flex items-center">
                 <button
-                  onClick={onOpenContact}
-                  className="btn-merge-right px-6 py-3 bg-[#F7941E] text-white text-sm font-medium hover:bg-[#DF7E0D] transition-colors cursor-pointer"
+                  type="button"
+                  onClick={onOpenDemo}
+                  className="btn-merge-right px-6 py-3 bg-[#DFF4FC]/95 text-[#0369A1] text-sm font-medium whitespace-nowrap shrink-0 hover:bg-[#C7EBFA] transition-colors cursor-pointer backdrop-blur-sm"
                 >
-                  Contact us
+                  Sign in ↗
                 </button>
                 <button
-                  onClick={onOpenDemo}
-                  className="btn-merge-left -ml-1 px-6 py-3 bg-[#DFF4FC]/95 text-[#0369A1] text-sm font-medium hover:bg-[#C7EBFA] transition-colors cursor-pointer backdrop-blur-sm"
+                  type="button"
+                  onClick={onOpenContact}
+                  className="btn-merge-left -ml-1 px-6 py-3 bg-[#F7941E] text-white text-sm font-medium whitespace-nowrap shrink-0 hover:bg-[#DF7E0D] transition-colors cursor-pointer"
                 >
-                  Open App ↗
+                  IT Support
                 </button>
               </div>
             </div>
@@ -336,13 +338,9 @@ export const Footer: React.FC<FooterProps> = ({ onOpenContact, onOpenDemo, onOpe
 
           <div className="mt-10 pt-6 border-t border-black/10 flex flex-wrap items-center justify-between gap-4 text-xs text-black/65">
             <span>© {new Date().getFullYear()} 1CloudHub · 1CH ATLAS Internal Knowledge Platform</span>
-            <button
-              type="button"
-              onClick={onOpenCookiePrefs}
-              className="underline underline-offset-4 hover:text-black transition-colors cursor-pointer"
-            >
-              Cookie Preferences
-            </button>
+            <span className="font-mono-identia uppercase tracking-wider text-[11px] text-black/50">
+              Internal Portal · 1CloudHub SSO
+            </span>
           </div>
         </div>
       </div>

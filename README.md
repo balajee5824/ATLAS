@@ -2,7 +2,7 @@
 
 **1CH ATLAS** is 1CloudHub's governed enterprise knowledge and sales-enablement platform. It gives Sales, Presales, Delivery, and Admin teams a single source of truth for approved decks, case studies, technical documents, templates, and people profiles — pairing role-based content governance and verification workflows with hybrid AI-assisted search, streaming Q&A, in-document annotations, and verbatim PowerPoint deck assembly from approved source slides.
 
-> **Documentation split:** Because this codebase is large (including a 10,200+ line full-stack server and 70+ TypeScript modules), this `README.md` gives you the complete high-level guide, architecture, real folder tree, data model, RBAC matrix, setup instructions, and known limitations. For module-by-module, component-by-component, and API-endpoint-level documentation, see **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)**.
+> **Documentation split:** Because this codebase is large (including a 10,900+ line full-stack server and 70+ TypeScript modules), this `README.md` gives you the complete high-level guide, architecture, real folder tree, data model, RBAC matrix, setup instructions, and known limitations. For module-by-module, component-by-component, and API-endpoint-level documentation, see **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)**.
 
 ---
 
@@ -28,7 +28,7 @@
 
 Every feature below is implemented in the current codebase:
 
-- **Public Marketing Landing Page (`src/components/`)** — Pre-login showcase with animated hero, capabilities, coverage, graph intelligence preview, trusted partners, use cases, contact/demo modals, and cookie banner.
+- **Public Marketing Landing Page (`src/components/`)** — Pre-login showcase aligned to 1CloudHub's 7 connected tools (Outlook, SharePoint, OneDrive, Teams, Slack, Jira, Confluence) with hero, capabilities, coverage, graph intelligence preview, trusted partners, use cases, direct Navbar module links into workspace screens, and **Sign in** / **IT Support** actions.
 - **Governed Knowledge Library & Search** — Hybrid lexical + semantic embedding search (`rankSearchResults` + Gemini embeddings), streaming AI search overview (SSE), filters by source/category/department/service line/status, duplicate detection, and RBAC visibility filtering.
 - **AI Assistant & Document Q&A (SSE Streaming)** — Persistent multi-session chat backed by PostgreSQL (`chat_sessions`, `chat_messages`), grounded RAG answers with inline clickable source citations, whole-document streaming summaries, reusable prompt library with sharing (`prompt_sharing_v1`), and custom AI Apps (`custom_apps`).
 - **Assemble Deck (Verbatim PPTX Compiler)** — Multi-deck slide planner and OOXML compiler (`src/lib/pptxCompiler.ts`, `src/utils/deckAssembly.ts`) that inspects uploaded `.pptx` decks, scores candidate slides, checks governance eligibility and staleness, detects topic gaps, supports saved drafts and bookmarks, performs **side-by-side slide diffing** when source decks update (`SlideDiffModal`), and compiles downloadable `.pptx` files persisted in PostgreSQL (`assembled_decks`).
@@ -50,7 +50,7 @@ Read directly from `package.json`, `vite.config.ts`, `tsconfig.json`, and source
 | --- | --- |
 | **Frontend** | React `19.0.1`, Vite `8.3.0`, TypeScript `7.0.2`, Tailwind CSS `4.3.3` (`@tailwindcss/vite`) |
 | **UI & Motion** | `lucide-react`, `motion`, `recharts`, `three`, `lottie-web` |
-| **Document Parsing & Viewing** | `pdfjs-dist`, `docx-preview`, `mammoth`, `xlsx`, `x-data-spreadsheet`, `jszip`, `@meshesha/pptxjs`, `pptxjs`, `jquery` |
+| **Document Parsing & Viewing** | `pdfjs-dist`, `docx-preview`, `mammoth`, `xlsx`, `jszip`, `@meshesha/pptxjs`, `pptxjs`, `jquery` |
 | **Backend / API** | Node.js, Express `4.21.2` (`server.ts`, run via `tsx server.ts`), `multer` (multipart uploads), `dotenv` |
 | **Database & ORM** | PostgreSQL (`pg`), Drizzle ORM `0.45.4`, `drizzle-kit` `0.31.11` |
 | **Auth** | Custom JWT persona/refresh sessions (`jsonwebtoken`), Microsoft Entra ID OAuth 2.0 (PKCE), Firebase Auth & `firebase-admin` |
@@ -109,10 +109,11 @@ flowchart LR
 
 ### How the pieces connect
 
-1. **Single full-stack entry point (`server.ts`)**: Express serves all `/api/*` (with JSON `404` fallback for unknown `/api/*` routes) and `/auth/callback` routes, initializes PostgreSQL schema seeding and session signing secrets on startup, caches unauthenticated workspace preview snapshots (`30s` TTL), and mounts `vite.middlewares` in development or static `dist/` assets in production.
+1. **Single full-stack entry point (`server.ts`)**: Express serves all `/api/*` (with JSON `404` fallback for unknown `/api/*` routes) and `/auth/callback` routes, applies security/CSP headers (including external font and media sources), initializes PostgreSQL schema seeding and session signing secrets on startup, caches unauthenticated workspace preview snapshots (`30s` TTL), and mounts `vite.middlewares` in development or static `dist/` assets in production.
 2. **Authentication flow**: `src/lib/firebase.ts` manages the in-memory access token and cookie-backed refresh flow (`authFetch`). `src/middleware/auth.ts` validates Bearer tokens against either custom persona/Microsoft JWTs (`src/lib/personaAuth.ts`) or Firebase Admin ID tokens (`src/lib/firebase-admin.ts`), safely rejecting malformed/unsigned JWTs (`401`) and loading the user's canonical role and status from PostgreSQL `users`.
 3. **AI & RAG pipeline**: `src/lib/gemini.ts` handles metadata classification, semantic embeddings, whole-document streaming summaries, and grounded Q&A. Document retrieval, RBAC access filtering, cosine + lexical ranking, and excerpt selection run locally via `src/utils/knowledgeEngine.ts`.
 4. **File storage & deck assembly**: Uploaded documents are parsed in-memory (`src/utils/extractDocumentText.ts`), stored in PostgreSQL `document_files` (base64) with local disk files under `uploads/`. Assembled `.pptx` decks are compiled verbatim using `jszip` inside `src/lib/pptxCompiler.ts` and persisted in `assembled_decks`.
+5. **Slimmed list payloads**: List and overview endpoints (`/api/app/bootstrap`, `/api/app/documents`, `/api/app/search`, `/api/app/governance`) omit full document/version `content` strings (returning empty strings in list responses) and load full content on demand via `GET /api/app/documents/:id` to significantly reduce transfer sizes.
 
 ---
 
@@ -125,12 +126,13 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 ├── README.md                          # Project overview, architecture, data model, RBAC, setup (this file)
 ├── docs/
 │   └── CODE_REFERENCE.md              # Full module, component, export, and API endpoint reference
-├── server.ts                          # Express full-stack server (10,252 lines): API routes, SSE, auth, Vite dev mount
-├── index.html                         # Vite HTML entry point
+├── server.ts                          # Express full-stack server (10,904 lines): API routes, SSE, auth, Vite dev mount
+├── index.html                         # Vite HTML entry point (title & meta synced to 1CH ATLAS)
+├── favicon.ico                        # Root favicon asset
 ├── package.json                       # Dependencies and npm scripts (dev, start, build, preview, clean, lint, test)
 ├── tsconfig.json                      # TypeScript compiler configuration
 ├── vite.config.ts                     # Vite build/dev configuration
-├── metadata.json                      # AI Studio metadata (note: still contains leftover template name; see Limitations)
+├── metadata.json                      # AI Studio metadata ("1CH ATLAS", synced with index.html)
 ├── .env.example                       # Documented environment variable template (no real secrets)
 ├── firebase-applet-config.json        # Client-side Firebase project configuration
 ├── bun.lock                           # Lockfile present at repo root (not manually documented)
@@ -147,10 +149,10 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │   ├── Capabilities.tsx           # Platform capabilities section
 │   │   ├── Chip.tsx                   # Styled badge/chip primitive for landing sections
 │   │   ├── ContactModal.tsx           # Contact sales modal dialog
-│   │   ├── CookieBanner.tsx           # Cookie consent banner & preferences modal
+│   │   ├── CookieBanner.tsx           # Cookie consent banner & preferences modal (unused / not mounted on landing page)
 │   │   ├── Coverage.tsx               # Regional/solution coverage showcase
 │   │   ├── DemoModal.tsx              # Book-a-demo modal dialog
-│   │   ├── Footer.tsx                 # Landing footer with links, modal triggers, and Cookie Preferences button
+│   │   ├── Footer.tsx                 # Landing footer with links, Sign in / IT Support triggers, and portal note
 │   │   ├── GraphIntelligence.tsx      # Interactive graph/knowledge visual section with ATLAS mark hover reveal
 │   │   ├── Hero.tsx                   # Above-the-fold hero section
 │   │   ├── Loader.tsx                 # Initial landing splash loader (`1ch_atlas_loader_seen` session state)
@@ -255,7 +257,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │       ├── uploadQueue.ts             # File validation, filename derivation, batch upload summary & concurrency runner
 │       ├── versionDiff.ts             # Snapshot text & metadata diff computation
 │       ├── viewerLayout.ts            # Viewer scaling, scroll-spacing audit, Excel sheet sanitizer
-│       └── *.test.ts                  # 17 unit test files (20 suites total across utils, lib, and middleware; run via npm test)
+│       └── *.test.ts                  # 19 unit test files (104 tests across utils, lib, and middleware; run via npm test)
 │
 ├── scripts/
 │   ├── benchmark_and_verify.ts        # HTTP/SSE latency benchmark & verification script against running server
@@ -263,6 +265,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   └── generateSampleDocs.js          # Node script generating sample XLSX/DOCX/etc. under public/assets/sample-docs/
 │
 ├── public/                            # Static assets served directly by Vite / Express
+│   ├── favicon.ico                    # App favicon (ICO)
 │   ├── favicon.png                    # App favicon (180×180 rounded RGBA PNG)
 │   ├── assets/
 │   │   ├── atlas-logo-cutout.png      # Alpha-transparent full logo for light surfaces
@@ -275,7 +278,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │   └── sample-docs/               # Bundled sample PPTX, PDF, DOCX, XLSX demo files
 │   └── videos/                        # Landing page looping MP4/AV1 videos (binary media)
 │
-├── uploads/                           # Runtime uploaded document binaries (14 sample/test files currently present)
+├── uploads/                           # Runtime uploaded document binaries (43 files, ~141 MB currently present)
 └── render-cache/                      # Cached rendered PDF preview artifact(s)
 ```
 
@@ -412,7 +415,7 @@ npm run build
 # 6. Start server in production mode (reads dist/)
 npm run start
 
-# 7. Run unit tests (20 test suites / 90 test cases across utils, lib, and middleware)
+# 7. Run unit tests (104 tests across utils, lib, and middleware)
 npm test
 
 # 8. Clean build outputs
@@ -433,6 +436,9 @@ Grounded strictly in current code comments and inspection:
 - **Connectors require server credentials** — `server.ts` returns `"is not yet configured"` for Slack, Google Workspace, Confluence, Jira, Notion, Dropbox, and Microsoft 365 until their respective environment variables are provided.
 - **`CLOUDCONVERT_API_KEY` unused in `server.ts`** — Listed in `.env.example`, but no `server.ts` code path currently calls CloudConvert; document previewing runs client-side in `RealDocViewer`.
 - **Large lazy chunks for rich client viewers/charts** — Secondary screens and `RealDocViewer` are code-split via `React.lazy`, though the on-demand chunks for `AnalyticsDashboard`, `RealDocViewer`, and `extractDocumentText` exceed 500 kB minified due to `recharts`, `pdfjs-dist`, and `xlsx`.
-- **Leftover template artifacts to review** — `metadata.json` retains `"name": "Identia"` and an identity-intelligence description (preserved for project metadata stability), and `src/utils/identity.ts` (plus `identity.test.ts`) contains identity-verification scoring helpers (`govIdMatch`/`dobMatch`/`phoneMatch`) unused by 1CH ATLAS. Confirm before removing.
+- **Pre-production security & auth checklist** — Before moving to production, restrict `/api/auth/persona-login` (currently lacks an origin check and production kill-switch), set `DISABLE_DEMO_ADMIN_LOGIN=true` (defaults to enabled), review unauthenticated `GET /api/preview/snapshot`, and configure `MS_GRAPH_*` and OnlyOffice environment variables for live corporate SSO/editing.
+- **Publishing bundle size limit (250 MB)** — Current workspace media (`uploads/` ~141 MB and `public/` ~54 MB) can push the production bundle past Cloud Run's 250 MB publishing limit. Prune or externally host large uploaded/reference files before publishing.
+- **Remaining dependency advisories** — After removing unused `x-data-spreadsheet`, `bun audit` reports 3 remaining advisories (2 high, 1 moderate) tied to `xlsx@0.18.5` and transitive `drizzle-kit > esbuild@0.18.20`.
+- **Leftover template artifact to review** — `src/utils/identity.ts` (plus `identity.test.ts`) contains identity-verification scoring helpers (`govIdMatch`/`dobMatch`/`phoneMatch`) unused by 1CH ATLAS. Confirm before removing.
 - **Phase 2 / future enhancement notes in code** — `src/utils/deckAssembly.ts` (embedded `customXml/atlasTraceability.xml` freshness tracking), `src/lib/pptxCompiler.ts`, `src/hub/components/PptxSlideThumbnail.tsx` (uncached image decode/repaint), and `src/db/repository.ts` contain Phase 2/3 design notes.
-- **Large monolithic server file** — `server.ts` is 10,252 lines; splitting routes into domain routers would improve maintainability.
+- **Large monolithic server file** — `server.ts` is 10,904 lines; splitting routes into domain routers would improve maintainability.

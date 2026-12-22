@@ -3,9 +3,9 @@ import { GleanLogoMark } from '../hub/components/GleanBrand';
 import { CheckCircle2, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   ConfluenceLogo,
-  GmailLogo,
-  GoogleDriveLogo,
   JiraLogo,
+  OneDriveLogo,
+  OutlookLogo,
   SharePointLogo,
   SlackLogo,
 } from '../hub/sourceMeta';
@@ -167,7 +167,7 @@ export const GraphIntelligence: React.FC = () => {
 
           <div className="lg:col-span-5 lg:pl-8 space-y-6">
             <p className="text-base sm:text-lg text-neutral-300 leading-relaxed font-normal">
-              1CH ATLAS connects 1CloudHub&apos;s approved documents, Gmail threads, Google Drive files, Slack and Teams discussions, Jira tickets, and Confluence pages. Every answer carries a verified source, version, and owner.
+              1CH ATLAS connects 1CloudHub&apos;s approved documents, Outlook threads, OneDrive and SharePoint files, Teams and Slack discussions, Jira tickets, and Confluence pages. Every answer carries a verified source, version, and owner.
             </p>
 
             <div>
@@ -509,7 +509,7 @@ export const GraphIntelligence: React.FC = () => {
                 </text>
               </g>
 
-              {/* 3. Mid-Left Spoke: Google Drive */}
+              {/* 3. Mid-Left Spoke: OneDrive */}
               <g>
                 <path
                   d={flatHexPath(drive.x, drive.y, 21, 4)}
@@ -519,17 +519,17 @@ export const GraphIntelligence: React.FC = () => {
                 />
                 <foreignObject x={drive.x - 10} y={drive.y - 10} width="20" height="20">
                   <div className="w-full h-full flex items-center justify-center">
-                    <GoogleDriveLogo className="w-4 h-4" />
+                    <OneDriveLogo className="w-4 h-4" />
                   </div>
                 </foreignObject>
                 <path
-                  d={chamferPillPath(drive.x - 196, drive.y - 16, 168, 32, 9)}
+                  d={chamferPillPath(drive.x - 208, drive.y - 16, 180, 32, 9)}
                   fill="#0A0C0F"
                   stroke={highlightConnect ? 'rgba(79,195,232,0.55)' : 'rgba(255,255,255,0.16)'}
                   strokeWidth="1"
                 />
                 <text
-                  x={drive.x - 112}
+                  x={drive.x - 118}
                   y={drive.y + 4}
                   textAnchor="middle"
                   fill={highlightConnect ? '#E0F5FC' : '#A3A3A3'}
@@ -537,11 +537,11 @@ export const GraphIntelligence: React.FC = () => {
                   letterSpacing="0.08em"
                   className="font-mono-identia"
                 >
-                  DRIVE · Q4 OKRS
+                  ONEDRIVE · Q4 OKRS
                 </text>
               </g>
 
-              {/* 4. Bottom-Left Spoke: Gmail */}
+              {/* 4. Bottom-Left Spoke: Outlook */}
               <g>
                 <path
                   d={flatHexPath(gmail.x, gmail.y, 21, 4)}
@@ -551,17 +551,17 @@ export const GraphIntelligence: React.FC = () => {
                 />
                 <foreignObject x={gmail.x - 10} y={gmail.y - 10} width="20" height="20">
                   <div className="w-full h-full flex items-center justify-center">
-                    <GmailLogo className="w-4 h-4" />
+                    <OutlookLogo className="w-4 h-4" />
                   </div>
                 </foreignObject>
                 <path
-                  d={chamferPillPath(gmail.x - 214, gmail.y - 16, 186, 32, 9)}
+                  d={chamferPillPath(gmail.x - 222, gmail.y - 16, 194, 32, 9)}
                   fill="#0A0C0F"
                   stroke={highlightGovern ? 'rgba(122,193,67,0.5)' : 'rgba(255,255,255,0.16)'}
                   strokeWidth="1"
                 />
                 <text
-                  x={gmail.x - 121}
+                  x={gmail.x - 125}
                   y={gmail.y + 4}
                   textAnchor="middle"
                   fill={highlightGovern ? '#DCF5C6' : '#A3A3A3'}
@@ -569,7 +569,7 @@ export const GraphIntelligence: React.FC = () => {
                   letterSpacing="0.08em"
                   className="font-mono-identia"
                 >
-                  GMAIL · ENG THREADS
+                  OUTLOOK · ENG THREADS
                 </text>
               </g>
 
