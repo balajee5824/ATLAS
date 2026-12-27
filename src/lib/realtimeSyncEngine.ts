@@ -1536,6 +1536,193 @@ async function fetchConfluenceDelta(
   };
 }
 
+async function fetchNotionDelta(
+  connector: typeof connectors.$inferSelect,
+  cursors: Record<string, string>,
+): Promise<ProviderFetchResult> {
+  const apiKey = process.env.NOTION_API_KEY?.trim();
+  if (!apiKey) throw new Error('Notion API key (NOTION_API_KEY) is not configured.');
+
+  const cursorKey = 'notion:edited';
+  const lastEdited = cursors[cursorKey];
+  const res = await fetch('https://api.notion.com/v1/search', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Notion-Version': '2022-06-28',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      page_size: 50,
+      sort: { direction: 'descending', timestamp: 'last_edited_time' },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Notion API returned HTTP ${res.status}`);
+
+  const data = (await res.json()) as {
+    results?: Array<{
+      id: string;
+      object?: string;
+      url?: string;
+      archived?: boolean;
+      in_trash?: boolean;
+      last_edited_time?: string;
+      title?: Array<{ plain_text?: string }>;
+      properties?: Record<
+        string,
+        { type?: string; title?: Array<{ plain_text?: string }> }
+      >;
+    }>;
+  };
+
+  const items: NormalizedSourceItem[] = [];
+  let maxEdited = lastEdited || '';
+  for (const entry of data.results ?? []) {
+    const editedTime = entry.last_edited_time || '';
+    if (lastEdited && editedTime && editedTime <= lastEdited) continue;
+    if (editedTime && editedTime > maxEdited) maxEdited = editedTime;
+
+    let title = '';
+    if (Array.isArray(entry.title)) {
+      title = entry.title.map((t) => t.plain_text || '').join('').trim();
+    } else if (entry.properties) {
+      for (const prop of Object.values(entry.properties)) {
+        if (prop?.type === 'title' && Array.isArray(prop.title)) {
+          title = prop.title.map((t) => t.plain_text || '').join('').trim();
+          if (title) break;
+        }
+      }
+    }
+    const cleanTitle = title || `Notion ${entry.object || 'Page'} ${entry.id.slice(0, 8)}`;
+    const scopeLabel = `${entry.object || 'page'} ${cleanTitle}`;
+    if (
+      !isScopeGoverned({
+        itemPathOrScope: scopeLabel,
+        selectedScopes: connector.selectedScopes ?? [],
+      })
+    ) {
+      continue;
+    }
+
+    const isDeleted = Boolean(entry.archived || entry.in_trash);
+    const summaryText = `Notion ${entry.object || 'page'}: ${cleanTitle}\nSource: ${entry.url || 'https://www.notion.so'}`;
+    items.push({
+      provider: 'notion',
+      externalId: entry.id,
+      title: cleanTitle,
+      fileName: `${cleanTitle.replace(/[^a-z0-9-_]+/gi, '-').slice(0, 60)}.md`,
+      mimeType: 'text/markdown',
+      fileSize: Buffer.byteLength(summaryText, 'utf8'),
+      folder: '/Notion',
+      sourceUrl: entry.url || 'https://www.notion.so',
+      content: summaryText,
+      deleted: isDeleted,
+      permissions: {
+        isDeletedOrRevoked: isDeleted,
+        isPublicOrgWide: !isDeleted,
+        allowedPrincipals: [],
+      },
+      updatedAt: editedTime ? new Date(editedTime) : new Date(),
+    });
+  }
+
+  const nextCursors = { ...cursors };
+  if (maxEdited) nextCursors[cursorKey] = maxEdited;
+  return {
+    items,
+    nextCursors,
+    scannedCount: (data.results ?? []).length,
+    note: `Notion delta scanned ${(data.results ?? []).length} item(s).`,
+  };
+}
+
+async function fetchDropboxDelta(
+  connector: typeof connectors.$inferSelect,
+  cursors: Record<string, string>,
+): Promise<ProviderFetchResult> {
+  const token = process.env.DROPBOX_ACCESS_TOKEN?.trim();
+  if (!token) throw new Error('Dropbox access token (DROPBOX_ACCESS_TOKEN) is not configured.');
+
+  const cursorKey = 'dropbox:cursor';
+  const existingCursor = cursors[cursorKey];
+  const endpoint = existingCursor
+    ? 'https://api.dropboxapi.com/2/files/list_folder/continue'
+    : 'https://api.dropboxapi.com/2/files/list_folder';
+  const body = existingCursor
+    ? { cursor: existingCursor }
+    : { path: '', recursive: true, include_deleted: true, limit: 100 };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Dropbox API returned HTTP ${res.status}`);
+
+  const data = (await res.json()) as {
+    cursor?: string;
+    entries?: Array<{
+      '.tag': 'file' | 'folder' | 'deleted';
+      id?: string;
+      name: string;
+      path_display?: string;
+      path_lower?: string;
+      size?: number;
+      server_modified?: string;
+    }>;
+  };
+
+  const items: NormalizedSourceItem[] = [];
+  for (const entry of data.entries ?? []) {
+    if (entry['.tag'] === 'folder') continue;
+    const displayPath = entry.path_display || `/${entry.name}`;
+    if (
+      !isScopeGoverned({
+        itemPathOrScope: displayPath,
+        selectedScopes: connector.selectedScopes ?? [],
+      })
+    ) {
+      continue;
+    }
+    const isDeleted = entry['.tag'] === 'deleted';
+    const extId = entry.id || entry.path_lower || displayPath;
+    const folderDir = displayPath.split('/').slice(0, -1).join('/') || '/';
+    const content = `Dropbox file: ${entry.name}\nPath: ${displayPath}`;
+    items.push({
+      provider: 'dropbox',
+      externalId: extId,
+      title: entry.name.replace(/\.[^.]+$/, '') || entry.name,
+      fileName: entry.name,
+      mimeType: 'application/octet-stream',
+      fileSize: typeof entry.size === 'number' ? entry.size : Buffer.byteLength(content, 'utf8'),
+      folder: `/Dropbox${folderDir === '/' ? '' : folderDir}`,
+      sourceUrl: `https://www.dropbox.com/home${encodeURI(displayPath)}`,
+      content,
+      deleted: isDeleted,
+      permissions: {
+        isDeletedOrRevoked: isDeleted,
+        isPublicOrgWide: !isDeleted,
+        allowedPrincipals: [],
+      },
+      updatedAt: entry.server_modified ? new Date(entry.server_modified) : new Date(),
+    });
+  }
+
+  const nextCursors = { ...cursors };
+  if (data.cursor) nextCursors[cursorKey] = data.cursor;
+  return {
+    items,
+    nextCursors,
+    scannedCount: (data.entries ?? []).length,
+    note: `Dropbox delta scanned ${(data.entries ?? []).length} entry(ies).`,
+  };
+}
+
 // -----------------------------------------------------------------------------
 // Webhook Subscription Registration / Renewal (Microsoft Graph)
 // -----------------------------------------------------------------------------
@@ -1762,6 +1949,12 @@ export async function runConnectorSync(params: {
         break;
       case 'confluence':
         fetchResult = await fetchConfluenceDelta(conn, cursors);
+        break;
+      case 'notion':
+        fetchResult = await fetchNotionDelta(conn, cursors);
+        break;
+      case 'dropbox':
+        fetchResult = await fetchDropboxDelta(conn, cursors);
         break;
       default:
         fetchResult = {

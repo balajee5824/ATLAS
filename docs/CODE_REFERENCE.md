@@ -1,6 +1,6 @@
 # 1CH ATLAS — Code Reference
 
-Companion technical reference to **[README.md](../README.md)**. Organized top-down by folder and file, documenting real exported functions, React components, types, classes, database schema objects, and Express API endpoints verified directly in the repository.
+Companion technical reference to **[README.md](../README.md)**, **[SYSTEM_DESIGN.md](./SYSTEM_DESIGN.md)**, **[ARCHITECTURE.md](./ARCHITECTURE.md)**, **[DATABASE_DESIGN.md](./DATABASE_DESIGN.md)**, **[DATA_FLOWS.md](./DATA_FLOWS.md)**, and **[INTEGRATIONS.md](./INTEGRATIONS.md)**. Organized top-down by folder and file, documenting real exported functions, React components, types, classes, database schema objects, and Express API endpoints verified directly in the repository.
 
 ---
 
@@ -23,7 +23,7 @@ Companion technical reference to **[README.md](../README.md)**. Organized top-do
 
 ## 1. Server API Routes (`server.ts`)
 
-`server.ts` (9,724 lines) mounts `express.json({ limit: '5mb' })`, serves all REST and Server-Sent Events (SSE) endpoints, and attaches either `vite.middlewares` (dev) or static `dist/` hosting with SPA fallback (prod). Protected routes use `requireAuth` (or `requireAuthenticatedIdentity` for onboarding status).
+`server.ts` (11,372 lines) mounts `express.json({ limit: '5mb' })`, serves all REST and Server-Sent Events (SSE) endpoints, and attaches either `vite.middlewares` (dev) or static `dist/` hosting with SPA fallback (prod). Protected routes use `requireAuth` (or `requireAuthenticatedIdentity` for onboarding status).
 
 ### Health & Authentication / SSO
 

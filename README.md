@@ -2,7 +2,18 @@
 
 **1CH ATLAS** is 1CloudHub's governed enterprise knowledge and sales-enablement platform. It gives Sales, Presales, Delivery, and Admin teams a single source of truth for approved decks, case studies, technical documents, templates, and people profiles — pairing role-based content governance and verification workflows with hybrid AI-assisted search, streaming Q&A, in-document annotations, and verbatim PowerPoint deck assembly from approved source slides.
 
-> **Documentation split:** Because this codebase is large (including an 11,370+ line full-stack server and 75+ TypeScript modules), this `README.md` gives you the complete high-level guide, architecture, real folder tree, data model, RBAC matrix, setup instructions, and known limitations. For module-by-module, component-by-component, and API-endpoint-level documentation, see **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)**.
+## Documentation Suite
+
+This `README.md` covers the project overview, repository layout, RBAC summary, and local setup instructions. Deep-dive architecture and engineering references live under `docs/`:
+
+| Document | Contents |
+| --- | --- |
+| **[docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)** | End-to-end system architecture, high-level Mermaid diagram, security & auth design, deployment runtime, and verified gaps |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Component architecture diagram, frontend-to-backend/API screen mapping, Express middleware pipeline, and testing architecture |
+| **[docs/DATABASE_DESIGN.md](docs/DATABASE_DESIGN.md)** | Complete PostgreSQL + Drizzle ORM schema (23 tables), Mermaid ERD, keys/constraints, `org_settings` JSONB buckets, and migration guide |
+| **[docs/DATA_FLOWS.md](docs/DATA_FLOWS.md)** | Mermaid sequence & flow diagrams for Auth/SSO, Upload & Governance, Hybrid Search/RAG SSE, Connectors/Webhooks, Deck Assembly, and Viewing |
+| **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** | External integrations (PostgreSQL, Gemini AI, Firebase/Google Drive/Gmail, Microsoft Entra ID & Graph, OnlyOffice, Slack, Confluence, Jira, Notion, Dropbox) |
+| **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)** | Exhaustive module-by-module export and Express API endpoint catalog |
 
 ---
 
@@ -16,11 +27,11 @@
 - [Roles & Permissions (RBAC)](#roles--permissions-rbac)
 - [Setup & Run Instructions](#setup--run-instructions)
   - [Prerequisites](#prerequisites)
-  - [Environment Variables](#environment-variables)
-  - [Install, Run, Build, Lint & Test](#install-run-build-lint--test)
+  - [Step-by-Step Local Setup](#step-by-step-local-setup)
+  - [Environment Variables Reference](#environment-variables-reference)
+  - [Additional npm Scripts](#additional-npm-scripts)
   - [Third-Party Services](#third-party-services)
-- [Known Limitations & TODOs](#known-limitations--todos)
-- [Full Code Reference](docs/CODE_REFERENCE.md)
+- [Known Limitations & Technical Debt](#known-limitations--technical-debt)
 
 ---
 
@@ -126,6 +137,11 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 /
 ├── README.md                          # Project overview, architecture, data model, RBAC, setup (this file)
 ├── docs/
+│   ├── SYSTEM_DESIGN.md               # Complete system architecture, security, deployment & gap audit
+│   ├── ARCHITECTURE.md                # Component architecture diagram, screen-to-API mapping & middleware pipeline
+│   ├── DATABASE_DESIGN.md             # PostgreSQL 23-table schema, Mermaid ERD & Drizzle migration guide
+│   ├── DATA_FLOWS.md                  # End-to-end Mermaid workflow & sequence diagrams
+│   ├── INTEGRATIONS.md                # External integrations, webhooks & configuration guide
 │   └── CODE_REFERENCE.md              # Full module, component, export, and API endpoint reference
 ├── server.ts                          # Express full-stack server (11,372 lines): API routes, SSE, webhooks, auth, Vite dev mount
 ├── index.html                         # Vite HTML entry point (title & meta synced to 1CH ATLAS)
@@ -252,7 +268,6 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │       ├── deckDraftVersioning.ts     # Draft-to-source version drift analysis
 │       ├── docParser.ts               # Browser-side PDF/text extraction helpers
 │       ├── extractDocumentText.ts     # Server/shared PPTX, DOCX, XLSX full-text extraction
-│       ├── identity.ts                # ⚠️ Appears leftover from "Identia" template — confirm before removing
 │       ├── knowledgeEngine.ts         # Access control, search ranking, staleness, governance KPIs, org tree (1,274 lines)
 │       ├── orgChart.ts                # Org directory validation, safe tree builder, integrity assertions
 │       ├── platformIntent.ts          # Detects "about 1CH ATLAS" meta-questions
@@ -381,80 +396,131 @@ Legacy role strings (`country_head`, `reviewer`, `editor`, `approver`) are norma
 
 ### Prerequisites
 
-- **Node.js** (modern LTS compatible with `tsx`, Vite 8, and `node:test`)
-- **PostgreSQL** database reachable via `SQL_HOST`
-- **Google Gemini API key** (`GEMINI_API_KEY`) for AI classification, embeddings, summaries, and Q&A
-- *(Optional)* Microsoft Entra ID app registration for corporate SSO, OnlyOffice Document Server for live editing, and external connector tokens
+- **Node.js** (modern LTS compatible with `tsx`, Vite 8, and `node:test`) and **npm**
+- **PostgreSQL** (v14+ recommended) reachable via `SQL_HOST`, with both a runtime role (`SQL_USER`) and a schema-migration/admin role (`SQL_ADMIN_USER`)
+- **Google Gemini API key** (`GEMINI_API_KEY`) for AI classification, semantic embeddings, streaming overviews, and grounded Q&A
+- *(Optional)* **OnlyOffice Document Server** for live server-assisted viewing/editing (falls back automatically to built-in client-side `RealDocViewer` when omitted)
+- *(Optional)* **Microsoft Entra ID** app registration for corporate SSO & M365 Graph connectors, plus Slack / Confluence / Jira credentials (see [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md))
 
-### Environment Variables
+### Step-by-Step Local Setup
 
-Configure these via `.env` (or hosting platform Secrets). **Never commit real secret values.** Copy `.env.example` as a starting point.
+1. **Clone the repository**
 
-| Category | Variable Name(s) | Purpose |
+   ```bash
+   git clone <repository-url>
+   cd <repository-directory>
+   ```
+
+2. **Install dependencies**
+
+   ```bash
+   npm install
+   ```
+
+3. **Copy `.env.example` to `.env`**
+
+   ```bash
+   cp .env.example .env
+   ```
+
+4. **Configure required environment variables**
+
+   Open `.env` and set at minimum:
+   - `NODE_ENV="development"` and `APP_URL="http://localhost:3000"`
+   - `GEMINI_API_KEY` (required for AI features; search degrades to lexical mode without it)
+   - `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` (runtime pool read by `src/db/index.ts`)
+   - `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD` (DDL credentials read by `src/db/drizzle.config.ts`)
+   - `SESSION_SECRET` (generate via `openssl rand -hex 32`) and optional non-production demo password overrides (`DEMO_PERSONA_PASSWORD`, `DEMO_ADMIN_PASSWORD`). Set `DISABLE_DEMO_ADMIN_LOGIN="true"` in production.
+
+5. **Set up PostgreSQL**
+
+   Create the target database and ensure both `SQL_USER` (runtime DML) and `SQL_ADMIN_USER` (schema DDL) can connect to `SQL_HOST` / `SQL_DB_NAME`:
+
+   ```sql
+   CREATE DATABASE atlas_db;
+   CREATE USER atlas_app WITH PASSWORD 'replace-with-runtime-db-password';
+   GRANT ALL PRIVILEGES ON DATABASE atlas_db TO atlas_app;
+   ```
+
+   *(Note: `src/db/drizzle.config.ts` defaults to `ssl: false` for local/Cloud SQL proxy; set `SQL_SSL="true"` if targeting a TLS-required remote Postgres instance.)*
+
+6. **Run database schema migration (Drizzle ORM)**
+
+   ```bash
+   npx drizzle-kit push --config src/db/drizzle.config.ts
+   ```
+
+   On first server boot, `seedDatabaseIfNeeded()` in `src/db/seed.ts` automatically seeds default taxonomy categories, connectors, org directory, rollout milestones, and sample knowledge assets idempotently.
+
+7. **Configure OnlyOffice and optional external integrations**
+
+   - **OnlyOffice (optional):** Set **both** `ONLYOFFICE_SERVER_URL` and `ONLYOFFICE_JWT_SECRET` (must match your OnlyOffice server's `JWT_SECRET`, and `APP_URL` must be reachable from the OnlyOffice server). If either is omitted, ATLAS fails closed and automatically uses built-in client-side rendering (`RealDocViewer`).
+   - **Microsoft Entra ID SSO & SharePoint/M365 Graph (optional):** Register an Entra ID app with redirect URI `${APP_URL}/auth/callback`, set `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, and `MS_GRAPH_WEBHOOK_CLIENT_STATE`, then configure ingestion scopes (site names or `*`) in **Connectors Hub**.
+   - **Google Drive & Gmail (browser-direct):** Works live via Firebase Google OAuth (`firebase-applet-config.json`) directly from **Connectors Hub** without server-side Google secrets.
+   - **Slack, Confluence, Jira, Notion, Dropbox (optional):** Populate their corresponding tokens and webhook secrets in `.env`. See **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** for complete setup instructions and required vendor permissions.
+
+8. **Start the application**
+
+   ```bash
+   # Development mode (Express API + Vite dev middlewares on http://localhost:3000)
+   npm run dev
+   ```
+
+   For a production build and run:
+
+   ```bash
+   npm run build
+   NODE_ENV=production npm run start
+   ```
+
+   *(Server listens on `PORT` from `.env`, defaulting to `3000` on `0.0.0.0`.)*
+
+### Environment Variables Reference
+
+Every variable in `.env.example` is verified as referenced in code. **Never commit `.env` or real secrets.**
+
+| Category | Variable Name(s) | Read By |
 | --- | --- | --- |
-| **Core App & AI** | `APP_URL`, `GEMINI_API_KEY`, `NODE_ENV` | Public app origin (used for OAuth redirect URI), Gemini SDK key, runtime mode |
-| **PostgreSQL (Runtime)** | `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` | Used by `src/db/index.ts` connection pool |
-| **PostgreSQL (Migrations)** | `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD` | Used by `src/db/drizzle.config.ts` (`drizzle-kit`) |
-| **Sessions & Demo Auth** | `SESSION_SECRET`, `DISABLE_DEMO_ADMIN_LOGIN`, `DEMO_ADMIN_PASSWORD`, `DEMO_PERSONA_PASSWORD` | JWT signing secret persistence & non-production demo login controls |
-| **Microsoft Entra ID SSO / M365** | `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, `MS_GRAPH_WEBHOOK_CLIENT_STATE`, `MS_GRAPH_SHAREPOINT_SITE_ID`, `MS_GRAPH_USER_ID`, `MS_GRAPH_DRIVE_ID` | OAuth 2.0 + PKCE login (`/auth/callback`), SharePoint/OneDrive/Teams/Outlook Graph delta sync, and `/api/webhooks/microsoft-graph` change notifications |
-| **OnlyOffice Integration** | `ONLYOFFICE_SERVER_URL`, `ONLYOFFICE_JWT_SECRET` | Optional OnlyOffice token/health endpoints |
-| **Optional Connectors** | `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `GOOGLE_WORKSPACE_ACCESS_TOKEN`, `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`, `CONFLUENCE_WEBHOOK_SECRET`, `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `NOTION_API_KEY`, `DROPBOX_ACCESS_TOKEN` | Server-side credentials for external enterprise connectors (Google Drive & Gmail also work live via browser-direct Google OAuth without `GOOGLE_WORKSPACE_ACCESS_TOKEN`) |
-| **Listed in `.env.example` (unused in `server.ts`)** | `CLOUDCONVERT_API_KEY` | Present in `.env.example` for future PPTX/DOCX→PDF rendering; not currently referenced in `server.ts` |
+| **Core Runtime & AI** | `NODE_ENV`, `PORT`, `APP_URL`, `GEMINI_API_KEY`, `DISABLE_HMR` | `server.ts`, `vite.config.ts`, `src/lib/gemini.ts`, `src/lib/microsoftOAuth.ts`, `src/lib/realtimeSyncEngine.ts` |
+| **PostgreSQL (Runtime)** | `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` | `src/db/index.ts` |
+| **PostgreSQL (Migrations)** | `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`, `SQL_SSL` | `src/db/drizzle.config.ts` |
+| **Sessions & Access Controls** | `SESSION_SECRET`, `DISABLE_DEMO_ADMIN_LOGIN`, `ENABLE_PUBLIC_PREVIEW_SNAPSHOT`, `DEMO_ADMIN_PASSWORD`, `DEMO_PERSONA_PASSWORD` | `server.ts`, `src/lib/personaAuth.ts`, `src/lib/realtimeSyncEngine.ts` |
+| **OnlyOffice (Optional)** | `ONLYOFFICE_SERVER_URL`, `ONLYOFFICE_JWT_SECRET` | `server.ts` |
+| **Microsoft Entra ID / M365** | `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, `MS_GRAPH_WEBHOOK_CLIENT_STATE`, `MS_GRAPH_SHAREPOINT_SITE_ID`, `MS_GRAPH_USER_ID`, `MS_GRAPH_DRIVE_ID` | `src/lib/microsoftOAuth.ts`, `src/lib/realtimeSyncEngine.ts`, `src/db/seed.ts` |
+| **Slack (Optional)** | `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` | `server.ts`, `src/lib/realtimeSyncEngine.ts`, `src/db/seed.ts` |
+| **Google Workspace (Optional)** | `GOOGLE_WORKSPACE_ACCESS_TOKEN` | `src/db/seed.ts` *(live Drive/Gmail panels use browser-direct Firebase OAuth)* |
+| **Confluence & Jira (Optional)** | `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`, `CONFLUENCE_WEBHOOK_SECRET`, `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET` | `server.ts`, `src/lib/realtimeSyncEngine.ts`, `src/db/seed.ts` |
+| **Notion & Dropbox (Optional)** | `NOTION_API_KEY`, `DROPBOX_ACCESS_TOKEN` | `src/lib/realtimeSyncEngine.ts`, `src/db/seed.ts` |
 
-Client Firebase configuration lives in `firebase-applet-config.json` at the repo root.
+Client Firebase configuration lives in `firebase-applet-config.json` at the repository root.
 
-### SharePoint & Microsoft 365 Connector Setup
+### Additional npm Scripts
 
-1. Register an app in **Microsoft Entra ID** and grant Microsoft Graph **Application permissions** (`Sites.Read.All` and `Files.Read.All`, plus admin consent; or `Sites.Selected` paired with `MS_GRAPH_SHAREPOINT_SITE_ID`).
-2. Add `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, and (recommended) `MS_GRAPH_WEBHOOK_CLIENT_STATE` to server Secrets, and ensure `APP_URL` is your public HTTPS origin.
-3. In **Connectors Hub → Microsoft SharePoint → Configure**, add your real SharePoint site name(s) or `*` (all accessible sites) under **Ingestion Scopes**, click **Save Configuration**, then click **Full Sync & Subscribe**.
-4. SharePoint supports full `@odata.nextLink` delta pagination, ACL mirroring, safe pre-authenticated file download redirects, and real-time webhook notifications at `POST /api/webhooks/microsoft-graph`.
+Verified directly against `package.json`:
 
-### Install, Run, Build, Lint & Test
-
-```bash
-# 1. Install dependencies
-npm install
-
-# 2. Push Drizzle schema to PostgreSQL (requires SQL_HOST, SQL_DB_NAME, SQL_ADMIN_USER, SQL_ADMIN_PASSWORD)
-npx drizzle-kit push --config src/db/drizzle.config.ts
-
-# 3. Start full-stack dev server (Express + Vite middlewares on port 3000)
-npm run dev
-
-# 4. Type-check (TypeScript)
-npm run lint
-
-# 5. Production build (outputs Vite SPA to dist/)
-npm run build
-
-# 6. Start server in production mode (reads dist/)
-npm run start
-
-# 7. Run unit tests (117 tests across utils, lib, and middleware)
-npm test
-
-# 8. Clean build outputs
-npm run clean
-```
+| Command | Script | Purpose |
+| --- | --- | --- |
+| `npm run dev` | `tsx server.ts` | Full-stack dev server (Express + Vite middlewares on `PORT`, default `3000`) |
+| `npm run build` | `vite build` | Production SPA bundle into `dist/` |
+| `NODE_ENV=production npm run start` | `tsx server.ts` | Production server serving API + static `dist/` on `PORT` (default `3000`) |
+| `npm run preview` | `vite preview` | Preview built `dist/` static frontend only |
+| `npm run lint` | `tsc --noEmit` | TypeScript type-check across frontend and server |
+| `npm test` | `tsx --test src/utils/*.test.ts src/lib/*.test.ts src/middleware/*.test.ts` | Runs the unit test suite |
+| `npm run clean` | `rm -rf dist server.js` | Removes build output artifacts |
 
 ### Third-Party Services
 
-Named only (configure credentials externally): **Google Gemini API** (`@google/genai`), **PostgreSQL**, **Firebase Authentication**, **Google Drive & Gmail APIs** (browser-direct OAuth), **Microsoft Entra ID / Microsoft Graph**, **OnlyOffice Document Server** (optional), **Slack**, **Confluence**, **Jira**, **Notion**, **Dropbox**, and **CloudConvert** (referenced in `.env.example` only).
+Named only (see **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** for full setup & status): **PostgreSQL**, **Google Gemini API** (`@google/genai`), **Firebase Authentication**, **Google Drive v3 & Gmail v1 APIs** (browser-direct OAuth), **Microsoft Entra ID & Microsoft Graph** (SharePoint, OneDrive, Teams, Outlook), **OnlyOffice Document Server** (optional), **Slack**, **Confluence**, **Jira**, **Notion**, and **Dropbox**.
 
 ---
 
-## Known Limitations & TODOs
+## Known Limitations & Technical Debt
 
-Grounded strictly in current code comments and inspection:
+Grounded strictly in codebase inspection (see **[docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md#9-existing-implementation-vs-recommended-future-improvements)** for the full architectural gap analysis):
 
-- **Microsoft Graph profile photos not yet wired** — `org_directory.photoUrl` is nullable and awaiting `/users/{id}/photo` sync once Graph API credentials are configured (TODO comments in `src/db/schema.ts`, `src/data/orgDirectorySeed.ts`, `src/utils/orgChart.ts`, `src/hub/screens/DirectoryHub.tsx`).
-- **Server-side connectors require vendor credentials** — Google Drive and Gmail work live via browser-direct Google OAuth, while SharePoint, OneDrive, Teams, Outlook, Slack, Confluence, Jira, Notion, and Dropbox stay marked *Not Configured* until their server environment secrets are provided.
-- **`CLOUDCONVERT_API_KEY` unused in `server.ts`** — Listed in `.env.example`, but no `server.ts` code path currently calls CloudConvert; document previewing runs client-side in `RealDocViewer`.
-- **Large lazy chunks for rich client viewers/charts** — Secondary screens and `RealDocViewer` are code-split via `React.lazy`, though the on-demand chunks for `AnalyticsDashboard`, `RealDocViewer`, and `extractDocumentText` exceed 500 kB minified due to `recharts`, `pdfjs-dist`, and `xlsx`.
-- **Pre-production security & auth checklist** — `/api/auth/persona-login` enforces same-origin validation, `/api/webhooks/microsoft-graph` fails closed when unconfigured (`503`), and OnlyOffice health checks hide internal server URLs. Before moving to production, set `DISABLE_DEMO_ADMIN_LOGIN=true`, configure `SESSION_SECRET` and `MS_GRAPH_*` (plus `MS_GRAPH_WEBHOOK_CLIENT_STATE`), and review unauthenticated `GET /api/preview/snapshot`.
-- **Publishing bundle size limit (250 MB)** — Current workspace media (`uploads/` ~141 MB and `public/` ~54 MB) can push the production bundle past Cloud Run's 250 MB publishing limit. Prune or externally host large uploaded/reference files before publishing.
-- **Remaining dependency advisories** — After removing unused `x-data-spreadsheet`, `bun audit` reports 3 remaining advisories (2 high, 1 moderate) tied to `xlsx@0.18.5` and transitive `drizzle-kit > esbuild@0.18.20`.
-- **Leftover template artifact to review** — `src/utils/identity.ts` (plus `identity.test.ts`) contains identity-verification scoring helpers (`govIdMatch`/`dobMatch`/`phoneMatch`) unused by 1CH ATLAS. Confirm before removing.
-- **Phase 2 / future enhancement notes in code** — `src/utils/deckAssembly.ts` (embedded `customXml/atlasTraceability.xml` freshness tracking), `src/lib/pptxCompiler.ts`, `src/hub/components/PptxSlideThumbnail.tsx` (uncached image decode/repaint), and `src/db/repository.ts` contain Phase 2/3 design notes.
-- **Large monolithic server file** — `server.ts` is 11,372 lines; splitting routes into domain routers would improve maintainability.
+- **No checked-in SQL migration history** — Schema updates are applied via `drizzle-kit push` (all 23 tables and 20 B-tree secondary indexes are defined in `src/db/schema.ts`), rather than versioned SQL files under `drizzle/`.
+- **Process-local in-memory caches & rate limiters** — Rate limiters (`createRateLimiter`), query embedding LRU cache, Gemini 429 cooldown map, and SSE `SyncEventHub` live in Node.js process memory (externalize to Redis for multi-instance scaling).
+- **Microsoft Graph profile photos not yet wired** — `org_directory.photoUrl` is nullable awaiting `/users/{id}/photo` sync.
+- **Server-side connectors require vendor credentials** — Google Drive and Gmail work live via browser-direct Google OAuth, while SharePoint, OneDrive, Teams, Outlook, Slack, Confluence, Jira, Notion, and Dropbox remain *Not Configured* until server env vars are provided.
+- **Bundle & DB binary footprint** — Workspace media (`uploads/` ~141 MB + `public/` ~54 MB) approaches Cloud Run's 250 MB publishing limit, and `document_files`/`assembled_decks` store base64 binaries in PostgreSQL (migrate to object storage like GCS/S3 for large-scale production).
+- **Large lazy chunks & monolithic `server.ts`** — `AnalyticsDashboard`, `RealDocViewer`, and `extractDocumentText` exceed 500 kB minified due to `recharts`/`pdfjs-dist`/`xlsx`; `server.ts` is ~11,400 lines.

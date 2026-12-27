@@ -194,7 +194,9 @@ import {
 } from './src/utils/taxonomy.ts';
 import { validateUploadFile } from './src/utils/uploadQueue.ts';
 
-const PORT = 3000;
+const parsedPort = Number(process.env.PORT);
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 const SAMPLE_DOCS_DIR = path.resolve(process.cwd(), 'public', 'assets', 'sample-docs');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -1262,14 +1264,27 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  let firebaseFrameOrigin = '';
+  try {
+    const fbCfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8')) as { authDomain?: unknown };
+      const domain = typeof fbCfg.authDomain === 'string' ? fbCfg.authDomain.trim() : '';
+      if (domain && /^[a-z0-9.-]+$/i.test(domain)) {
+        firebaseFrameOrigin = ` https://${domain}`;
+      }
+    }
+  } catch {
+    // Ignore malformed optional firebase config
+  }
+  const cspHeader =
+    `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://www.gstatic.com https://accounts.google.com; frame-src 'self'${firebaseFrameOrigin} https://accounts.google.com https://drive.google.com https://docs.google.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.prod.website-files.com; img-src 'self' data: blob: https:; media-src 'self' https: blob: data:; connect-src 'self' https: wss: ws:;`;
+
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://www.gstatic.com https://accounts.google.com; frame-src 'self' https://project-5b591d88-83fc-48f5-946.firebaseapp.com https://accounts.google.com https://drive.google.com https://docs.google.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.prod.website-files.com; img-src 'self' data: blob: https:; media-src 'self' https: blob: data:; connect-src 'self' https: wss: ws:;",
-    );
+    res.setHeader('Content-Security-Policy', cspHeader);
     if (isHttpsRequest(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -1323,8 +1338,19 @@ async function startServer() {
     label: 'contact',
   });
 
+  const previewRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    label: 'preview',
+  });
+
   app.use(['/api/auth/persona-login', '/api/auth/demo-admin-login', '/api/auth/refresh'], authRateLimiter);
 
+  if (process.env.NODE_ENV === 'production' && !(process.env.SESSION_SECRET || '').trim()) {
+    console.warn(
+      'Security notice: SESSION_SECRET is not set in production; falling back to persisted org_settings secret.',
+    );
+  }
   await ensureSessionSigningSecret().catch(() => null);
 
   app.get('/api/health', (_req, res) => {
@@ -2095,8 +2121,21 @@ async function startServer() {
   let previewSnapshotCache: { payload: Record<string, unknown>; expiresAt: number } | null = null;
   const PREVIEW_SNAPSHOT_TTL_MS = 30_000;
 
-  app.get('/api/preview/snapshot', async (_req, res) => {
+  const isPublicPreviewEnabled = () => {
+    const flag = String(process.env.ENABLE_PUBLIC_PREVIEW_SNAPSHOT || '').trim().toLowerCase();
+    if (flag === 'false') return false;
+    if (process.env.NODE_ENV === 'production') return flag === 'true';
+    return true;
+  };
+
+  app.get('/api/preview/snapshot', previewRateLimiter, async (_req, res) => {
     try {
+      if (!isPublicPreviewEnabled()) {
+        res.status(403).json({
+          error: 'Public workspace preview is disabled in production. Please sign in.',
+        });
+        return;
+      }
       const nowMs = Date.now();
       if (previewSnapshotCache && previewSnapshotCache.expiresAt > nowMs) {
         res.setHeader('Cache-Control', 'public, max-age=30');
@@ -2201,8 +2240,9 @@ async function startServer() {
 
       const visibleDocs = allDocs
         .filter((d) => canUserAccessDocument(previewUser, d))
-        .map(({ embedding: _emb, ...rest }) => ({
+        .map(({ embedding: _emb, content: _content, ...rest }) => ({
           ...rest,
+          content: '',
           isOutdated:
             rest.status === 'archived'
               ? false
@@ -3221,12 +3261,17 @@ async function startServer() {
   });
 
   const ONLYOFFICE_SERVER_URL = (process.env.ONLYOFFICE_SERVER_URL || '').trim();
-  const ONLYOFFICE_JWT_SECRET =
-    (process.env.ONLYOFFICE_JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+  const ONLYOFFICE_JWT_SECRET = (process.env.ONLYOFFICE_JWT_SECRET || '').trim();
+  const isOnlyOfficeConfigured = Boolean(ONLYOFFICE_SERVER_URL && ONLYOFFICE_JWT_SECRET);
+  if (ONLYOFFICE_SERVER_URL && !ONLYOFFICE_JWT_SECRET) {
+    console.warn(
+      'OnlyOffice disabled: ONLYOFFICE_SERVER_URL is set without ONLYOFFICE_JWT_SECRET. Configure both to enable OnlyOffice.',
+    );
+  }
 
   const handleOnlyOfficeToken = async (req: AuthRequest, res: any) => {
     try {
-      if (!ONLYOFFICE_SERVER_URL) {
+      if (!isOnlyOfficeConfigured) {
         res.status(503).json({
           configured: false,
           error: 'OnlyOffice Document Server is not configured; using built-in document viewer.',
@@ -4065,7 +4110,7 @@ async function startServer() {
     next: express.NextFunction,
   ) => {
     const rawOo = typeof req.query.ooToken === 'string' ? req.query.ooToken.trim() : '';
-    if (ONLYOFFICE_SERVER_URL && rawOo) {
+    if (isOnlyOfficeConfigured && rawOo) {
       try {
         const claims = jwt.verify(rawOo, ONLYOFFICE_JWT_SECRET) as {
           purpose?: string;
@@ -5365,7 +5410,7 @@ async function startServer() {
 
   const handleHealthCheck = async (_req: any, res: any) => {
     const startTime = Date.now();
-    if (!ONLYOFFICE_SERVER_URL) {
+    if (!isOnlyOfficeConfigured) {
       res.json({
         status: 'unconfigured',
         configured: false,
@@ -5378,7 +5423,8 @@ async function startServer() {
     }
     try {
       const parsedOoUrl = new URL(ONLYOFFICE_SERVER_URL);
-      if (parsedOoUrl.protocol !== 'https:' && parsedOoUrl.protocol !== 'http:') {
+      const blockedHost = /^(169\.254\.169\.254|metadata\.google\.internal)$/i.test(parsedOoUrl.hostname);
+      if ((parsedOoUrl.protocol !== 'https:' && parsedOoUrl.protocol !== 'http:') || blockedHost) {
         res.json({
           status: 'unconfigured',
           configured: false,

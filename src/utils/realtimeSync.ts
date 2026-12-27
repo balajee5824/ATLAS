@@ -146,7 +146,7 @@ export const CONNECTOR_SYNC_PROFILES: Record<string, ConnectorSyncProfile> = {
   notion: {
     provider: 'notion',
     label: 'Notion',
-    mechanism: 'Notion Last-Edited Delta Recovery',
+    mechanism: 'Notion Search API Incremental Delta Sync',
     webhookPath: null,
     supportsWebhooks: false,
     supportsDeltaQuery: true,
@@ -158,14 +158,14 @@ export const CONNECTOR_SYNC_PROFILES: Record<string, ConnectorSyncProfile> = {
   dropbox: {
     provider: 'dropbox',
     label: 'Dropbox',
-    mechanism: 'Dropbox List-Folder Delta Cursor',
+    mechanism: 'Dropbox list_folder Cursor Delta Sync',
     webhookPath: null,
-    supportsWebhooks: true,
+    supportsWebhooks: false,
     supportsDeltaQuery: true,
     requiredEnvVars: ['DROPBOX_ACCESS_TOKEN'],
     webhookSecretEnvVar: null,
     subscriptionMaxTtlMinutes: null,
-    recommendedScopes: ['files.content.read'],
+    recommendedScopes: ['files.metadata.read', 'files.content.read'],
   },
 };
 

@@ -1,6 +1,7 @@
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -116,7 +117,13 @@ export const documents = pgTable('documents', {
   storagePath: text('storage_path'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('documents_category_id_idx').on(table.categoryId),
+  index('documents_status_idx').on(table.status),
+  index('documents_source_app_idx').on(table.sourceApp),
+  index('documents_updated_at_idx').on(table.updatedAt),
+  index('documents_owner_uid_idx').on(table.ownerUid),
+]);
 
 export const documentVersions = pgTable('document_versions', {
   id: serial('id').primaryKey(),
@@ -139,7 +146,9 @@ export const documentVersions = pgTable('document_versions', {
   isOfficialLatest: boolean('is_official_latest').notNull().default(false),
   status: text('status').notNull().default('draft'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('document_versions_doc_id_idx').on(table.documentId),
+]);
 
 export const approvalActions = pgTable('approval_actions', {
   id: serial('id').primaryKey(),
@@ -152,7 +161,9 @@ export const approvalActions = pgTable('approval_actions', {
   actorRole: text('actor_role').notNull(),
   comment: text('comment').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('approval_actions_doc_id_idx').on(table.documentId),
+]);
 
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
@@ -169,7 +180,10 @@ export const notifications = pgTable('notifications', {
   readByUids: jsonb('read_by_uids').$type<string[]>().notNull().default([]),
   dismissedByUids: jsonb('dismissed_by_uids').$type<string[]>().notNull().default([]),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('notifications_recipient_uid_idx').on(table.recipientUid),
+  index('notifications_doc_id_idx').on(table.documentId),
+]);
 
 export const documentComments = pgTable('document_comments', {
   id: serial('id').primaryKey(),
@@ -187,7 +201,9 @@ export const documentComments = pgTable('document_comments', {
     .default([]),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('document_comments_doc_id_idx').on(table.documentId),
+]);
 
 export const rolloutMilestones = pgTable('rollout_milestones', {
   id: serial('id').primaryKey(),
@@ -236,7 +252,9 @@ export const connectorSyncLogs = pgTable('connector_sync_logs', {
   durationMs: integer('duration_ms').notNull().default(0),
   message: text('message').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('connector_sync_logs_connector_id_idx').on(table.connectorId),
+]);
 
 export const chatSessions = pgTable('chat_sessions', {
   id: serial('id').primaryKey(),
@@ -244,7 +262,9 @@ export const chatSessions = pgTable('chat_sessions', {
   title: text('title').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('chat_sessions_user_uid_idx').on(table.userUid),
+]);
 
 export const chatMessages = pgTable('chat_messages', {
   id: serial('id').primaryKey(),
@@ -274,7 +294,9 @@ export const chatMessages = pgTable('chat_messages', {
   knowledgeScope: text('knowledge_scope').notNull().default('company'),
   latencyMs: integer('latency_ms').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('chat_messages_session_id_idx').on(table.sessionId),
+]);
 
 export const prompts = pgTable('prompts', {
   id: serial('id').primaryKey(),
@@ -321,7 +343,10 @@ export const searchLogs = pgTable('search_logs', {
   latencyMs: integer('latency_ms').notNull().default(0),
   clickedDocumentId: integer('clicked_document_id'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('search_logs_user_uid_idx').on(table.userUid),
+  index('search_logs_created_at_idx').on(table.createdAt),
+]);
 
 export const auditLogs = pgTable('audit_logs', {
   id: serial('id').primaryKey(),
@@ -333,7 +358,10 @@ export const auditLogs = pgTable('audit_logs', {
   resourceId: text('resource_id').notNull(),
   details: jsonb('details').$type<Record<string, unknown>>().notNull().default({}),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('audit_logs_created_at_idx').on(table.createdAt),
+  index('audit_logs_actor_uid_idx').on(table.actorUid),
+]);
 
 export const orgSettings = pgTable('org_settings', {
   id: serial('id').primaryKey(),
@@ -369,7 +397,10 @@ export const collectionItems = pgTable('collection_items', {
   sortOrder: integer('sort_order').notNull().default(0),
   addedByName: text('added_by_name').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('collection_items_collection_id_idx').on(table.collectionId),
+  index('collection_items_doc_id_idx').on(table.documentId),
+]);
 
 export const documentFiles = pgTable('document_files', {
   id: serial('id').primaryKey(),
@@ -382,7 +413,9 @@ export const documentFiles = pgTable('document_files', {
   fileSize: integer('file_size').notNull().default(0),
   contentBase64: text('content_base64').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('document_files_doc_id_idx').on(table.documentId),
+]);
 
 export const assembledDecks = pgTable('assembled_decks', {
   id: text('id').primaryKey(),

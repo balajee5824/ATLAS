@@ -83,7 +83,10 @@ const DEMO_PASSCODE_VALUE = (process.env.DEMO_PERSONA_PASSWORD || ['demo', '1234
 const EXPECTED_PASSCODE_HASH = crypto.scryptSync(DEMO_PASSCODE_VALUE, SCRYPT_SALT, 32);
 
 export function isDemoAdminLoginEnabled(): boolean {
-  return String(process.env.DISABLE_DEMO_ADMIN_LOGIN || '').trim().toLowerCase() !== 'true';
+  const flag = String(process.env.DISABLE_DEMO_ADMIN_LOGIN || '').trim().toLowerCase();
+  if (flag === 'true') return false;
+  if (process.env.NODE_ENV === 'production' && flag !== 'false') return false;
+  return true;
 }
 
 function getExpectedDemoAdminPasscodeHash(): Buffer {

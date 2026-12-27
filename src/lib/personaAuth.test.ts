@@ -86,6 +86,18 @@ describe('personaAuth token signing, rotation, and persistent secret verificatio
       process.env.DISABLE_DEMO_ADMIN_LOGIN = 'true';
       assert.equal(isDemoAdminLoginEnabled(), false);
       assert.equal(verifyDemoAdminCredentials('admin@1cloudhub.com', 'custom-qa-password'), false);
+
+      // Fail-closed in production when DISABLE_DEMO_ADMIN_LOGIN is unset
+      const prevNodeEnv = process.env.NODE_ENV;
+      try {
+        delete process.env.DISABLE_DEMO_ADMIN_LOGIN;
+        process.env.NODE_ENV = 'production';
+        assert.equal(isDemoAdminLoginEnabled(), false);
+        assert.equal(verifyDemoAdminCredentials('admin@1cloudhub.com', 'custom-qa-password'), false);
+      } finally {
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+      }
     } finally {
       if (prevDisable === undefined) delete process.env.DISABLE_DEMO_ADMIN_LOGIN;
       else process.env.DISABLE_DEMO_ADMIN_LOGIN = prevDisable;
