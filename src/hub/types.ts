@@ -252,6 +252,46 @@ export interface HubRolloutMilestone {
   updatedAt: string;
 }
 
+export interface ConnectorRealtimeInfo {
+  mode: 'webhook_plus_delta' | 'delta_fallback' | 'not_configured' | string;
+  mechanism: string;
+  supportsWebhooks: boolean;
+  supportsDeltaQuery: boolean;
+  webhookCallbackPath: string | null;
+  webhookSecretEnvVar: string | null;
+  webhookSecretConfigured: boolean;
+  subscriptionId: string | null;
+  subscriptionStatus:
+    | 'active'
+    | 'webhook_ready'
+    | 'pending_verification'
+    | 'expired'
+    | 'disconnected'
+    | 'error'
+    | 'not_configured'
+    | string;
+  subscriptionExpiresAt: string | null;
+  pendingChanges: number;
+  lastWebhookAt: string | null;
+  lastDeltaRecoveryAt: string | null;
+  needsRecovery: boolean;
+  lastError: string | null;
+}
+
+export interface SourceFreshnessItem {
+  provider: string;
+  name: string;
+  status: string;
+  isConfigured: boolean;
+  lastSyncAt: string | null;
+  indexedItemsCount: number;
+  mode: string;
+  subscriptionStatus: string;
+  pendingChanges: number;
+  lastWebhookAt: string | null;
+  hasError: boolean;
+}
+
 export interface HubConnector {
   id: number;
   provider: string;
@@ -270,6 +310,7 @@ export interface HubConnector {
   lastSyncAt: string | null;
   lastError: string | null;
   indexedItemsCount: number;
+  realtime?: ConnectorRealtimeInfo;
   updatedAt?: string;
 }
 

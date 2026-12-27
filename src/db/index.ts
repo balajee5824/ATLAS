@@ -52,9 +52,10 @@ export const createPool = () => {
       database: process.env['SQL_DB_NAME'],
       max: 10,
       connectionTimeoutMillis: 30_000,
-      idleTimeoutMillis: 20_000,
+      idleTimeoutMillis: 10_000,
+      maxLifetimeSeconds: 180,
       keepAlive: true,
-      keepAliveInitialDelayMillis: 10_000,
+      keepAliveInitialDelayMillis: 5_000,
       allowExitOnIdle: false,
     });
 
@@ -71,17 +72,19 @@ export const createPool = () => {
       if (typeof lastArg === 'function') {
         return rawQuery(...args);
       }
-      const delays = [800, 2000];
+      const delays = [250, 800, 2000];
       const exec = async () => {
         for (let attempt = 0; ; attempt++) {
           try {
             return await (rawQuery(...args) as Promise<unknown>);
           } catch (err) {
             if (attempt < delays.length && isTransientPgConnectionError(err)) {
-              const reason = err instanceof Error ? err.message : String(err);
-              console.warn(
-                `Transient SQL connection error (attempt ${attempt + 1}/${delays.length + 1}); retrying in ${delays[attempt]}ms: ${reason}`,
-              );
+              if (attempt >= 1) {
+                const reason = err instanceof Error ? err.message : String(err);
+                console.warn(
+                  `Transient SQL connection error (attempt ${attempt + 1}/${delays.length + 1}); retrying in ${delays[attempt]}ms: ${reason}`,
+                );
+              }
               await sleep(delays[attempt]);
               continue;
             }

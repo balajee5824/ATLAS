@@ -35,6 +35,7 @@ import type {
   HubUser,
   HubUserPermissions,
   PreviewSnapshot,
+  SourceFreshnessItem,
 } from './types';
 
 export class AccountBlockedError extends Error {
@@ -1488,11 +1489,112 @@ export const hubApi = {
     return parseJson(res);
   },
 
-  async syncConnector(id: number): Promise<{ syncLog: HubSyncLog }> {
+  async syncConnector(
+    id: number,
+    triggerType?: 'initial' | 'delta_recovery' | 'manual',
+  ): Promise<{ syncLog: HubSyncLog }> {
     const res = await authFetch(`/api/app/connectors/${id}/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ triggerType: triggerType ?? 'manual' }),
+    });
+    return parseJson(res);
+  },
+
+  async subscribeConnectorWebhook(
+    id: number,
+  ): Promise<{
+    subscription: {
+      status: string;
+      subscriptionId: string | null;
+      expiresAt: string | null;
+      message: string;
+    };
+    connector: HubConnector;
+  }> {
+    const res = await authFetch(`/api/app/connectors/${id}/subscribe`, {
       method: 'POST',
     });
     return parseJson(res);
+  },
+
+  async reconcileConnector(id: number): Promise<{ syncLog: HubSyncLog }> {
+    const res = await authFetch(`/api/app/connectors/${id}/reconcile`, {
+      method: 'POST',
+    });
+    return parseJson(res);
+  },
+
+  async getSyncFreshness(): Promise<{
+    sources: SourceFreshnessItem[];
+    activeClients: number;
+    serverTime: string;
+  }> {
+    const res = await authFetch('/api/app/sync/freshness');
+    return parseJson(res);
+  },
+
+  async subscribeSyncStream(
+    handlers: {
+      onConnected?: () => void;
+      onStatus?: (payload: {
+        provider: string;
+        connectorId: number;
+        status: string;
+        lastSyncAt: string | null;
+        indexedItemsCount: number;
+        realtime: HubConnector['realtime'];
+      }) => void;
+      onDocumentUpserted?: (payload: {
+        document: HubDocument;
+        sourceApp: string;
+        ts: string;
+      }) => void;
+      onDocumentRemoved?: (payload: {
+        documentId: number;
+        sourceApp: string;
+        reason: string;
+        ts: string;
+      }) => void;
+    },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await authFetch('/api/app/sync/stream', {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`Live sync stream unavailable (HTTP ${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        let eventName = 'message';
+        let dataLine = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        try {
+          const parsed = JSON.parse(dataLine);
+          if (eventName === 'sync:connected') handlers.onConnected?.();
+          else if (eventName === 'sync:status') handlers.onStatus?.(parsed);
+          else if (eventName === 'sync:document_upserted') handlers.onDocumentUpserted?.(parsed);
+          else if (eventName === 'sync:document_removed') handlers.onDocumentRemoved?.(parsed);
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    }
   },
 
   async triageMigrationDocument(

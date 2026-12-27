@@ -1508,6 +1508,7 @@ export const CollectionsHub: React.FC<CollectionsHubProps> = ({
             <button
               type="button"
               onClick={() => setCreateOpen(false)}
+              aria-label="Close create collection dialog"
               className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
             >
               <X className="w-4 h-4" />

@@ -2,7 +2,7 @@
 
 **1CH ATLAS** is 1CloudHub's governed enterprise knowledge and sales-enablement platform. It gives Sales, Presales, Delivery, and Admin teams a single source of truth for approved decks, case studies, technical documents, templates, and people profiles — pairing role-based content governance and verification workflows with hybrid AI-assisted search, streaming Q&A, in-document annotations, and verbatim PowerPoint deck assembly from approved source slides.
 
-> **Documentation split:** Because this codebase is large (including a 10,900+ line full-stack server and 70+ TypeScript modules), this `README.md` gives you the complete high-level guide, architecture, real folder tree, data model, RBAC matrix, setup instructions, and known limitations. For module-by-module, component-by-component, and API-endpoint-level documentation, see **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)**.
+> **Documentation split:** Because this codebase is large (including an 11,370+ line full-stack server and 75+ TypeScript modules), this `README.md` gives you the complete high-level guide, architecture, real folder tree, data model, RBAC matrix, setup instructions, and known limitations. For module-by-module, component-by-component, and API-endpoint-level documentation, see **[docs/CODE_REFERENCE.md](docs/CODE_REFERENCE.md)**.
 
 ---
 
@@ -37,8 +37,9 @@ Every feature below is implemented in the current codebase:
 - **Collections, Deal Kits & Org Directory** — Pinned/nested collections (`collections`, `collection_items`), shareable stage/audience Deal Kits (`deal_kits`), and a validated 1CloudHub organization chart (`org_directory`, `DirectoryHub`) separate from RBAC login accounts.
 - **Global Command Palette (`⌘K` / `Ctrl+K`)** — Keyboard-driven launcher (`CommandPalette`) for quick navigation, actions, documents, collections, and people search across the workspace.
 - **Insights / Analytics & Admin Hub** — Search/usage/governance KPI analytics (`AnalyticsDashboard`, CSV export), user lifecycle management (invite, bulk invite, role assignment, pending approval queue, deactivate/delete), category taxonomy, rollout milestones, and audit logging.
-- **Enterprise Connectors Framework** — Configuration, sync execution, sync logs, and migration triage UI for external sources (Microsoft 365, Slack, Google Workspace, Confluence, Jira, Notion, Dropbox); requires server-side credentials to synchronize live data.
-- **Authentication & Onboarding** — Persona JWT login (4h access / 7d refresh cookies), optional non-production Demo Admin login, Microsoft Entra ID OAuth 2.0 + PKCE SSO (`/api/auth/microsoft/*` and `/auth/callback`), Firebase Auth client/admin support, and first-login onboarding screens for pending/deactivated accounts.
+- **Enterprise Connectors & Real-Time Sync Framework** — Configuration, custom ingestion scopes (including site-level or `*` wildcard matching), real-time webhook endpoints (`/api/webhooks/microsoft-graph`, `/api/webhooks/slack`, `/api/webhooks/jira`, `/api/webhooks/confluence`), incremental delta pagination & recovery, sync logs, and legacy migration triage for Microsoft 365 (SharePoint, OneDrive, Teams, Outlook), Slack, Confluence, Jira, Notion, Dropbox, and Figma.
+- **Live Browser-Direct Google Drive & Gmail Connectors (OAuth + CRUD)** — One-click Firebase Google sign-in panels (`GoogleDriveLivePanel`, `GmailLivePanel`) with in-memory browser tokens, direct REST calls to Google Drive v3 and Gmail v1, live CRUD actions with confirmation dialogs, and server-side indexing into ATLAS Search (`/api/app/google-drive/*`, `/api/app/gmail/*`).
+- **Authentication & Onboarding** — Persona JWT login with same-origin enforcement (4h access / 7d refresh cookies), optional non-production Demo Admin login, Microsoft Entra ID OAuth 2.0 + PKCE SSO (`/api/auth/microsoft/*` and `/auth/callback`), Firebase Auth client/admin support, and first-login onboarding screens for pending/deactivated accounts.
 
 ---
 
@@ -126,7 +127,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 ├── README.md                          # Project overview, architecture, data model, RBAC, setup (this file)
 ├── docs/
 │   └── CODE_REFERENCE.md              # Full module, component, export, and API endpoint reference
-├── server.ts                          # Express full-stack server (10,904 lines): API routes, SSE, auth, Vite dev mount
+├── server.ts                          # Express full-stack server (11,372 lines): API routes, SSE, webhooks, auth, Vite dev mount
 ├── index.html                         # Vite HTML entry point (title & meta synced to 1CH ATLAS)
 ├── favicon.ico                        # Root favicon asset
 ├── package.json                       # Dependencies and npm scripts (dev, start, build, preview, clean, lint, test)
@@ -148,7 +149,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   ├── components/                    # Public marketing landing page components (15 files)
 │   │   ├── Capabilities.tsx           # Platform capabilities section
 │   │   ├── Chip.tsx                   # Styled badge/chip primitive for landing sections
-│   │   ├── ContactModal.tsx           # Contact sales modal dialog
+│   │   ├── ContactModal.tsx           # IT Support & Help modal dialog (Escape/backdrop dismiss, dialog ARIA, ticket logging)
 │   │   ├── CookieBanner.tsx           # Cookie consent banner & preferences modal (unused / not mounted on landing page)
 │   │   ├── Coverage.tsx               # Regional/solution coverage showcase
 │   │   ├── DemoModal.tsx              # Book-a-demo modal dialog
@@ -163,8 +164,8 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │   └── WhoWeServe.tsx             # Target audience / team overview section
 │   │
 │   ├── hub/                           # Authenticated 1CH ATLAS workspace
-│   │   ├── WorkspaceShell.tsx         # Main app shell (2,281 lines): sidebar, mobile drawer, lazy-loaded screens, modals, Cmd+K
-│   │   ├── api.ts                     # Typed hubApi client (1,841 lines), SSE stream consumer, AccountBlockedError
+│   │   ├── WorkspaceShell.tsx         # Main app shell (2,403 lines): sidebar, mobile drawer, lazy-loaded screens, modals, Cmd+K
+│   │   ├── api.ts                     # Typed hubApi client (2,228 lines), SSE stream consumer, AccountBlockedError
 │   │   ├── types.ts                   # Shared TypeScript interfaces for screens, docs, users, drafts, annotations, etc.
 │   │   ├── sourceMeta.tsx             # Brand/connector/file-type icons, SOURCE_META registry, live URL guard, date/byte formatters
 │   │   │
@@ -188,7 +189,7 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │   │   ├── ConnectorsHub.tsx      # Connector catalog, config, sync logs, migration triage (Admin)
 │   │   │   └── AdminHub.tsx           # User management, taxonomy categories, org settings, rollout milestones (Admin)
 │   │   │
-│   │   └── components/                # 20 reusable in-app components
+│   │   └── components/                # 22 reusable in-app components
 │   │       ├── AssembleDeckModal.tsx          # Quick modal to trigger deck assembly from selected docs/slides
 │   │       ├── BulkActionsBar.tsx             # Floating bar for bulk status/verify/tag actions
 │   │       ├── CommandPalette.tsx             # Global Cmd+K / Ctrl+K command palette
@@ -196,14 +197,16 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │       ├── DocumentAnnotationsPanel.tsx   # Page/slide-anchored comments, @mentions, replies, resolve/reopen
 │   │       ├── DocumentChatPanel.tsx          # In-document streaming Q&A sidebar panel
 │   │       ├── ErrorBoundary.tsx              # React error boundary for workspace/view recovery
-│   │       ├── GleanBrand.tsx                 # ATLAS logos (`ATLAS_LOGO_SRC` & cutouts with hover fade), splash/modal, badges, toast
+│   │       ├── GleanBrand.tsx                 # ATLAS logos (`ATLAS_LOGO_SRC` & cutouts with hover fade), Escape-dismissible starfield modal, badges, bottom-center toast
+│   │       ├── GmailLivePanel.tsx             # Live browser-direct Gmail OAuth CRUD & ATLAS Search sync panel
+│   │       ├── GoogleDriveLivePanel.tsx       # Live browser-direct Google Drive OAuth CRUD & ATLAS Search sync panel
 │   │       ├── Icons3D.tsx                    # Custom dimensional SVG navigation icons
 │   │       ├── MarkdownRenderer.tsx           # Safe React markdown + inline citation renderer
 │   │       ├── OnboardingScreens.tsx          # PendingApprovalView, AccountDeactivatedView, FirstLoginWelcomeModal
 │   │       ├── PermissionsModal.tsx           # Role & capability matrix modal
 │   │       ├── PersonaLoginView.tsx           # Sign-in screen (Microsoft SSO, persona cards, optional demo admin)
 │   │       ├── PptxSlideThumbnail.tsx         # Client-side PPTX slide canvas/DOM thumbnail renderer with cache
-│   │       ├── RealDocViewer.tsx              # Multi-format previewer (PDF, PPTX, DOCX, XLSX, MD/text)
+│   │       ├── RealDocViewer.tsx              # Multi-format previewer (PDF, PPTX, DOCX, XLSX, MD/text; Escape-to-close & ARIA toolbar)
 │   │       ├── SlideDiffModal.tsx             # Side-by-side slide diff modal for drifted Assemble Deck drafts
 │   │       ├── SlideThumbnailReviewModal.tsx  # Full-size slide thumbnail review & reorder modal
 │   │       ├── StalenessBadge.tsx             # Overdue / due-soon / verified review status badge
@@ -223,9 +226,13 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │   │   ├── firebase.ts                # Client session state, token refresh, restoreSessionOnBoot, authFetch (410 lines)
 │   │   ├── firebase-admin.ts          # Firebase Admin SDK Auth export (11 lines)
 │   │   ├── gemini.ts                  # @google/genai client: embeddings, classification, RAG & SSE streaming (1,077 lines)
+│   │   ├── gmailRoutes.ts             # Server indexing routes for live Gmail connector (/api/app/gmail/*)
+│   │   ├── googleDriveAuth.tsx        # Client-side Firebase Google Workspace OAuth (Drive + Gmail scopes, in-memory token)
+│   │   ├── googleDriveRoutes.ts       # Server indexing routes for live Google Drive connector (/api/app/google-drive/*)
 │   │   ├── microsoftOAuth.ts          # Entra ID PKCE state, authorize URL, token decoding, Graph profile, callback HTML
 │   │   ├── personaAuth.ts             # Demo personas, demo admin check, JWT sign/verify/refresh (318 lines)
 │   │   ├── pptxCompiler.ts            # Verbatim PPTX slide inspector & OOXML zip assembler (1,171 lines)
+│   │   ├── realtimeSyncEngine.ts      # Microsoft Graph (SharePoint/OneDrive/Outlook/Teams), Slack, Jira, Confluence sync & webhooks
 │   │   ├── firebaseAuth.test.ts       # Unit tests for client auth/session handling
 │   │   └── personaAuth.test.ts        # Unit tests for persona JWT signing & verification
 │   │
@@ -251,13 +258,15 @@ Matches the exact repository tree at the time of documentation (excluding `node_
 │       ├── platformIntent.ts          # Detects "about 1CH ATLAS" meta-questions
 │       ├── pptxSlideLayout.ts         # OOXML slide geometry/fill/text/table parser for thumbnail rendering
 │       ├── rbac.ts                    # Canonical 4-role RBAC matrix, screen/action gating, bulk-invite parser (459 lines)
+│       ├── realtimeSync.ts            # Webhook signature verification, Graph provider routing, ACL mapping, scope governance
 │       ├── rolePrompts.ts             # Role-specific suggested prompts
 │       ├── streamMetaSplitter.ts      # Splits embedded JSON metadata from streaming SSE chunks
 │       ├── taxonomy.ts                # Service lines, industries, countries, deal stages, ownership rules
 │       ├── uploadQueue.ts             # File validation, filename derivation, batch upload summary & concurrency runner
+│       ├── userInitials.ts            # Clean avatar initials computation (strips parenthetical suffixes & punctuation)
 │       ├── versionDiff.ts             # Snapshot text & metadata diff computation
 │       ├── viewerLayout.ts            # Viewer scaling, scroll-spacing audit, Excel sheet sanitizer
-│       └── *.test.ts                  # 19 unit test files (104 tests across utils, lib, and middleware; run via npm test)
+│       └── *.test.ts                  # 24 unit test files (117 tests across utils, lib, and middleware; run via npm test)
 │
 ├── scripts/
 │   ├── benchmark_and_verify.ts        # HTTP/SSE latency benchmark & verification script against running server
@@ -387,12 +396,19 @@ Configure these via `.env` (or hosting platform Secrets). **Never commit real se
 | **PostgreSQL (Runtime)** | `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` | Used by `src/db/index.ts` connection pool |
 | **PostgreSQL (Migrations)** | `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD` | Used by `src/db/drizzle.config.ts` (`drizzle-kit`) |
 | **Sessions & Demo Auth** | `SESSION_SECRET`, `DISABLE_DEMO_ADMIN_LOGIN`, `DEMO_ADMIN_PASSWORD`, `DEMO_PERSONA_PASSWORD` | JWT signing secret persistence & non-production demo login controls |
-| **Microsoft Entra ID SSO / M365** | `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET` | OAuth 2.0 + PKCE login (`/auth/callback`) & M365 connector |
+| **Microsoft Entra ID SSO / M365** | `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, `MS_GRAPH_WEBHOOK_CLIENT_STATE`, `MS_GRAPH_SHAREPOINT_SITE_ID`, `MS_GRAPH_USER_ID`, `MS_GRAPH_DRIVE_ID` | OAuth 2.0 + PKCE login (`/auth/callback`), SharePoint/OneDrive/Teams/Outlook Graph delta sync, and `/api/webhooks/microsoft-graph` change notifications |
 | **OnlyOffice Integration** | `ONLYOFFICE_SERVER_URL`, `ONLYOFFICE_JWT_SECRET` | Optional OnlyOffice token/health endpoints |
-| **Optional Connectors** | `SLACK_BOT_TOKEN`, `GOOGLE_WORKSPACE_ACCESS_TOKEN`, `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`, `JIRA_BASE_URL`, `JIRA_API_TOKEN`, `NOTION_API_KEY`, `DROPBOX_ACCESS_TOKEN` | Server-side credentials for external enterprise connectors |
+| **Optional Connectors** | `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `GOOGLE_WORKSPACE_ACCESS_TOKEN`, `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`, `CONFLUENCE_WEBHOOK_SECRET`, `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_WEBHOOK_SECRET`, `NOTION_API_KEY`, `DROPBOX_ACCESS_TOKEN` | Server-side credentials for external enterprise connectors (Google Drive & Gmail also work live via browser-direct Google OAuth without `GOOGLE_WORKSPACE_ACCESS_TOKEN`) |
 | **Listed in `.env.example` (unused in `server.ts`)** | `CLOUDCONVERT_API_KEY` | Present in `.env.example` for future PPTX/DOCX→PDF rendering; not currently referenced in `server.ts` |
 
 Client Firebase configuration lives in `firebase-applet-config.json` at the repo root.
+
+### SharePoint & Microsoft 365 Connector Setup
+
+1. Register an app in **Microsoft Entra ID** and grant Microsoft Graph **Application permissions** (`Sites.Read.All` and `Files.Read.All`, plus admin consent; or `Sites.Selected` paired with `MS_GRAPH_SHAREPOINT_SITE_ID`).
+2. Add `MS_GRAPH_TENANT_ID`, `MS_GRAPH_CLIENT_ID`, `MS_GRAPH_CLIENT_SECRET`, and (recommended) `MS_GRAPH_WEBHOOK_CLIENT_STATE` to server Secrets, and ensure `APP_URL` is your public HTTPS origin.
+3. In **Connectors Hub → Microsoft SharePoint → Configure**, add your real SharePoint site name(s) or `*` (all accessible sites) under **Ingestion Scopes**, click **Save Configuration**, then click **Full Sync & Subscribe**.
+4. SharePoint supports full `@odata.nextLink` delta pagination, ACL mirroring, safe pre-authenticated file download redirects, and real-time webhook notifications at `POST /api/webhooks/microsoft-graph`.
 
 ### Install, Run, Build, Lint & Test
 
@@ -415,7 +431,7 @@ npm run build
 # 6. Start server in production mode (reads dist/)
 npm run start
 
-# 7. Run unit tests (104 tests across utils, lib, and middleware)
+# 7. Run unit tests (117 tests across utils, lib, and middleware)
 npm test
 
 # 8. Clean build outputs
@@ -424,7 +440,7 @@ npm run clean
 
 ### Third-Party Services
 
-Named only (configure credentials externally): **Google Gemini API** (`@google/genai`), **PostgreSQL**, **Firebase Authentication**, **Microsoft Entra ID / Microsoft Graph**, **OnlyOffice Document Server** (optional), **Slack**, **Google Workspace**, **Confluence**, **Jira**, **Notion**, **Dropbox**, and **CloudConvert** (referenced in `.env.example` only).
+Named only (configure credentials externally): **Google Gemini API** (`@google/genai`), **PostgreSQL**, **Firebase Authentication**, **Google Drive & Gmail APIs** (browser-direct OAuth), **Microsoft Entra ID / Microsoft Graph**, **OnlyOffice Document Server** (optional), **Slack**, **Confluence**, **Jira**, **Notion**, **Dropbox**, and **CloudConvert** (referenced in `.env.example` only).
 
 ---
 
@@ -433,12 +449,12 @@ Named only (configure credentials externally): **Google Gemini API** (`@google/g
 Grounded strictly in current code comments and inspection:
 
 - **Microsoft Graph profile photos not yet wired** — `org_directory.photoUrl` is nullable and awaiting `/users/{id}/photo` sync once Graph API credentials are configured (TODO comments in `src/db/schema.ts`, `src/data/orgDirectorySeed.ts`, `src/utils/orgChart.ts`, `src/hub/screens/DirectoryHub.tsx`).
-- **Connectors require server credentials** — `server.ts` returns `"is not yet configured"` for Slack, Google Workspace, Confluence, Jira, Notion, Dropbox, and Microsoft 365 until their respective environment variables are provided.
+- **Server-side connectors require vendor credentials** — Google Drive and Gmail work live via browser-direct Google OAuth, while SharePoint, OneDrive, Teams, Outlook, Slack, Confluence, Jira, Notion, and Dropbox stay marked *Not Configured* until their server environment secrets are provided.
 - **`CLOUDCONVERT_API_KEY` unused in `server.ts`** — Listed in `.env.example`, but no `server.ts` code path currently calls CloudConvert; document previewing runs client-side in `RealDocViewer`.
 - **Large lazy chunks for rich client viewers/charts** — Secondary screens and `RealDocViewer` are code-split via `React.lazy`, though the on-demand chunks for `AnalyticsDashboard`, `RealDocViewer`, and `extractDocumentText` exceed 500 kB minified due to `recharts`, `pdfjs-dist`, and `xlsx`.
-- **Pre-production security & auth checklist** — Before moving to production, restrict `/api/auth/persona-login` (currently lacks an origin check and production kill-switch), set `DISABLE_DEMO_ADMIN_LOGIN=true` (defaults to enabled), review unauthenticated `GET /api/preview/snapshot`, and configure `MS_GRAPH_*` and OnlyOffice environment variables for live corporate SSO/editing.
+- **Pre-production security & auth checklist** — `/api/auth/persona-login` enforces same-origin validation, `/api/webhooks/microsoft-graph` fails closed when unconfigured (`503`), and OnlyOffice health checks hide internal server URLs. Before moving to production, set `DISABLE_DEMO_ADMIN_LOGIN=true`, configure `SESSION_SECRET` and `MS_GRAPH_*` (plus `MS_GRAPH_WEBHOOK_CLIENT_STATE`), and review unauthenticated `GET /api/preview/snapshot`.
 - **Publishing bundle size limit (250 MB)** — Current workspace media (`uploads/` ~141 MB and `public/` ~54 MB) can push the production bundle past Cloud Run's 250 MB publishing limit. Prune or externally host large uploaded/reference files before publishing.
 - **Remaining dependency advisories** — After removing unused `x-data-spreadsheet`, `bun audit` reports 3 remaining advisories (2 high, 1 moderate) tied to `xlsx@0.18.5` and transitive `drizzle-kit > esbuild@0.18.20`.
 - **Leftover template artifact to review** — `src/utils/identity.ts` (plus `identity.test.ts`) contains identity-verification scoring helpers (`govIdMatch`/`dobMatch`/`phoneMatch`) unused by 1CH ATLAS. Confirm before removing.
 - **Phase 2 / future enhancement notes in code** — `src/utils/deckAssembly.ts` (embedded `customXml/atlasTraceability.xml` freshness tracking), `src/lib/pptxCompiler.ts`, `src/hub/components/PptxSlideThumbnail.tsx` (uncached image decode/repaint), and `src/db/repository.ts` contain Phase 2/3 design notes.
-- **Large monolithic server file** — `server.ts` is 10,904 lines; splitting routes into domain routers would improve maintainability.
+- **Large monolithic server file** — `server.ts` is 11,372 lines; splitting routes into domain routers would improve maintainability.

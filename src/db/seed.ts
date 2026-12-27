@@ -45,6 +45,7 @@ export const CONNECTOR_DESCRIPTIONS: Record<string, string> = {
   jira: 'Index Jira epics, incident postmortems, and architecture decision tickets via REST API.',
   notion: 'Connect Notion team workspaces, product specs, and playbooks via Notion API.',
   dropbox: 'Synchronize Dropbox Business team folders and partner media assets.',
+  figma: 'Index approved brand slide kits, UI libraries, and cloud architecture diagrams from Figma.',
 };
 
 export function checkConnectorEnvConfigured(provider: string): boolean {

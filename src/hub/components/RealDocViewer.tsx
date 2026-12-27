@@ -701,9 +701,16 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
 
     const renderMammothFallback = async (buf: ArrayBuffer) => {
       const result = await mammoth.convertToHtml({ arrayBuffer: buf.slice(0) });
+      const escapeFallbackHtml = (text: string) =>
+        text
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       const rawHtml = result.value?.trim()
         ? DOMPurify.sanitize(result.value, { ADD_DATA_URI_TAGS: ['img'] })
-        : `<p>${(doc.content || doc.title || 'Empty Word document').replace(/</g, '&lt;')}</p>`;
+        : `<p>${escapeFallbackHtml(doc.content || doc.title || 'Empty Word document')}</p>`;
       container.innerHTML =
         `<div class="docx-wrapper"><section class="docx" style="width: 816px; padding: 40px 52px;"><article class="docx-mammoth-fallback">${rawHtml}</article></section></div>`;
     };
@@ -1403,10 +1410,15 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     return computeFitToWidthScale(baseWidth, nativeSlideSize.width || 960, zoom, 32);
   }, [fileFormat, scrollViewportWidth, stageSize.width, nativeSlideSize.width, zoom]);
 
-  // Slide navigation keyboard shortcuts for PPTX only in full-screen modal (PDF & DOCX use native vertical scrolling)
+  // Slide navigation and Escape-to-close keyboard shortcuts in full-screen modal (PDF & DOCX use native vertical scrolling)
   useEffect(() => {
     if (embedded) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && onClose) {
+        e.preventDefault();
+        onClose();
+        return;
+      }
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
       if (fileFormat === 'ppt') {
         if (e.key === 'ArrowRight' || e.key === 'PageDown') {
@@ -1420,7 +1432,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [embedded, fileFormat, currentPage, goToPage]);
+  }, [embedded, fileFormat, currentPage, goToPage, onClose]);
 
   const handleDownload = () => {
     // Always route server-backed documents and historical versions through onDownload so download audit events & counts are recorded
@@ -1599,6 +1611,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
           <button
             type="button"
             onClick={() => onClose?.()}
+            aria-label="Close document viewer"
             className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer flex items-center gap-1 text-xs font-medium shrink-0"
             title="Back to library"
           >
@@ -1640,6 +1653,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                 type="button"
                 onClick={() => goToPage(currentPage - 1)}
                 disabled={currentPage <= 1}
+                aria-label={`Previous ${pageUnit}`}
                 className="p-1 rounded text-slate-600 hover:bg-white disabled:opacity-40 cursor-pointer"
                 title={`Previous ${pageUnit}`}
               >
@@ -1652,6 +1666,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
                 type="button"
                 onClick={() => goToPage(currentPage + 1)}
                 disabled={currentPage >= totalPages}
+                aria-label={`Next ${pageUnit}`}
                 className="p-1 rounded text-slate-600 hover:bg-white disabled:opacity-40 cursor-pointer"
                 title={`Next ${pageUnit}`}
               >
@@ -1673,6 +1688,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(50, z - 15))}
+                aria-label="Zoom Out"
                 className="p-1.5 rounded text-slate-600 hover:bg-white cursor-pointer"
                 title="Zoom Out"
               >
@@ -1681,6 +1697,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
               <button
                 type="button"
                 onClick={() => setZoom(100)}
+                aria-label="Reset zoom to 100%"
                 className="text-xs font-medium text-slate-700 px-1.5 py-0.5 rounded hover:bg-white tabular-nums cursor-pointer"
                 title="Reset to Fit Width"
               >
@@ -1689,6 +1706,7 @@ export const RealDocViewer: React.FC<RealDocViewerProps> = ({
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(250, z + 15))}
+                aria-label="Zoom In"
                 className="p-1.5 rounded text-slate-600 hover:bg-white cursor-pointer"
                 title="Zoom In"
               >

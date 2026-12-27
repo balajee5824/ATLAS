@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Check, Info, Minus, X } from 'lucide-react';
+import { computeUserInitials } from '../../utils/userInitials';
 
 export const ATLAS_LOGO_SRC = '/assets/aistudio/image_cc99e01c.png';
 const ATLAS_LOGO_CUTOUT_LIGHT = '/assets/atlas-logo-cutout.png?v=2';
@@ -205,6 +206,18 @@ export const GleanStarfieldModal: React.FC<{
   title?: string;
   children: React.ReactNode;
 }> = ({ open, onClose, maxWidthClass = 'max-w-[480px]', children }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div
@@ -240,13 +253,7 @@ export const VerificationBadge: React.FC<{
   if (status !== 'verified' && status !== 'deprecated') return null;
 
   const isVerified = status === 'verified';
-  const initials = (verifiedByName || 'Governance Reviewer')
-    .trim()
-    .split(/\s+/)
-    .map((p) => p[0])
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
+  const initials = computeUserInitials(verifiedByName || 'Governance Reviewer', 'GR');
 
   return (
     <span className="relative inline-flex items-center align-middle leading-none group/vbadge shrink-0">
@@ -312,7 +319,7 @@ export const GleanToastBanner: React.FC<{
   return (
     <div
       role="status"
-      className="fixed top-[62px] left-1/2 z-50 atlas-glass-overlay rounded-2xl border border-slate-200/80 px-4 py-2.5 flex items-center gap-3 text-xs text-slate-800 glean-toast-enter max-w-[min(92vw,540px)]"
+      className="fixed bottom-5 left-1/2 z-50 atlas-glass-overlay rounded-2xl border border-slate-200/80 px-4 py-2.5 flex items-center gap-3 text-xs text-slate-800 glean-toast-enter max-w-[min(92vw,540px)] shadow-lg"
     >
       <span
         className={`w-5 h-5 rounded-full flex items-center justify-center text-white shrink-0 ${

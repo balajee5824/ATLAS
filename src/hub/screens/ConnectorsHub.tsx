@@ -15,6 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import { hubApi } from '../api';
+import { GoogleDriveLivePanel } from '../components/GoogleDriveLivePanel';
+import { GmailLivePanel } from '../components/GmailLivePanel';
 import type {
   HubCategory,
   HubConnector,
@@ -48,6 +50,28 @@ interface ConnectorsHubProps {
 
 const LEGACY_PROVIDERS = new Set(['sharepoint', 'teams', 'onedrive']);
 
+function normalizeSyncFrequency(raw?: string | null): string {
+  const value = (raw || '').trim().toLowerCase();
+  switch (value) {
+    case '15m':
+    case 'every_15m':
+      return 'every_15m';
+    case '1h':
+    case 'hourly':
+      return 'hourly';
+    case '6h':
+    case 'every_6h':
+      return 'every_6h';
+    case '24h':
+    case 'daily':
+      return 'daily';
+    case 'manual':
+      return 'manual';
+    default:
+      return 'hourly';
+  }
+}
+
 export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
   screen,
   connectors,
@@ -70,12 +94,17 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [ownerDrafts, setOwnerDrafts] = useState<Record<number, string>>({});
   const [catDrafts, setCatDrafts] = useState<Record<number, string>>({});
+  const [googleDriveLiveConnected, setGoogleDriveLiveConnected] = useState(false);
+  const [gmailLiveConnected, setGmailLiveConnected] = useState(false);
+  const [customScopeInput, setCustomScopeInput] = useState('');
 
   const selectedConnector =
     connectors.find((c) => c.id === selectedConnectorId) ?? connectors[0] ?? null;
 
   const [draftScopes, setDraftScopes] = useState<string[]>(selectedConnector?.selectedScopes ?? []);
-  const [draftFreq, setDraftFreq] = useState<string>(selectedConnector?.syncFrequency ?? 'hourly');
+  const [draftFreq, setDraftFreq] = useState<string>(
+    normalizeSyncFrequency(selectedConnector?.syncFrequency),
+  );
   const [draftRespectPerms, setDraftRespectPerms] = useState<boolean>(
     selectedConnector?.respectSourcePermissions ?? true,
   );
@@ -86,11 +115,19 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
   const openConfig = (conn: HubConnector) => {
     onSelectConnector(conn.id);
     setDraftScopes(conn.selectedScopes ?? []);
-    setDraftFreq(conn.syncFrequency ?? 'hourly');
+    setDraftFreq(normalizeSyncFrequency(conn.syncFrequency));
     setDraftRespectPerms(conn.respectSourcePermissions ?? true);
     setDraftLegacyReadOnly(conn.legacyReadOnly ?? false);
+    setCustomScopeInput('');
     setFeedback(null);
     onNavigate('connector-config');
+  };
+
+  const handleAddCustomScope = (scopeToAdd?: string) => {
+    const trimmed = (scopeToAdd ?? customScopeInput).trim();
+    if (!trimmed) return;
+    setDraftScopes((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+    if (!scopeToAdd) setCustomScopeInput('');
   };
 
   const refreshFromServer = async () => {
@@ -98,7 +135,10 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
     onConnectorsUpdated(fresh.connectors, fresh.syncLogs);
   };
 
-  const handleTriggerSync = async (conn: HubConnector) => {
+  const handleTriggerSync = async (
+    conn: HubConnector,
+    mode: 'initial' | 'delta_recovery' | 'manual' = 'manual',
+  ) => {
     if (previewMode) {
       onRequireSignIn();
       return;
@@ -106,7 +146,10 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
     setBusyId(conn.id);
     setFeedback(null);
     try {
-      const res = await hubApi.syncConnector(conn.id);
+      const res =
+        mode === 'delta_recovery'
+          ? await hubApi.reconcileConnector(conn.id)
+          : await hubApi.syncConnector(conn.id, mode);
       await refreshFromServer();
       setFeedback({ type: 'ok', text: res.syncLog.message });
     } catch (err) {
@@ -120,18 +163,42 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
     }
   };
 
+  const handleActivateWebhook = async (conn: HubConnector) => {
+    if (previewMode) {
+      onRequireSignIn();
+      return;
+    }
+    setBusyId(conn.id);
+    setFeedback(null);
+    try {
+      const res = await hubApi.subscribeConnectorWebhook(conn.id);
+      await refreshFromServer();
+      setFeedback({ type: 'ok', text: res.subscription.message });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to register webhook subscription.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSyncAllConfigured = async () => {
     if (previewMode) {
       onRequireSignIn();
       return;
     }
     const ready = connectors.filter(
-      (c) => c.status === 'connected' || c.status === 'active' || c.status === 'synced',
+      (c) =>
+        (c.status === 'connected' || c.status === 'active' || c.status === 'synced') &&
+        c.provider !== 'google_drive' &&
+        c.provider !== 'gmail',
     );
     if (ready.length === 0) {
       setFeedback({
         type: 'err',
-        text: 'No connectors are currently configured with active server credentials.',
+        text: 'No server-side connectors are currently configured with active credentials. For Google Drive and Gmail, open their Live Sync panel.',
       });
       return;
     }
@@ -472,8 +539,26 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
 
                       <div className="text-[11px] text-neutral-500 space-y-1 pt-1">
                         <div>
-                          Scopes: {(conn.selectedScopes ?? []).length} selected · Schedule:{' '}
-                          <span className="capitalize">{conn.syncFrequency}</span>
+                          Mode:{' '}
+                          <span className="text-neutral-800 font-medium">
+                            {(conn.provider === 'google_drive' || conn.provider === 'gmail') &&
+                            conn.status === 'connected'
+                              ? 'Browser Google OAuth (Live CRUD)'
+                              : conn.realtime?.mode === 'webhook_plus_delta'
+                                ? 'Real-time Webhook + Delta'
+                                : conn.realtime?.mode === 'delta_fallback'
+                                  ? 'Incremental Delta'
+                                  : conn.provider === 'google_drive' || conn.provider === 'gmail'
+                                    ? 'Browser Google OAuth'
+                                    : 'Awaiting Credentials'}
+                          </span>
+                          {conn.realtime?.needsRecovery && (
+                            <span className="ml-1.5 text-amber-700 font-medium">· Recovery needed</span>
+                          )}
+                        </div>
+                        <div>
+                          Scopes: {(conn.selectedScopes ?? []).length} selected · Pending:{' '}
+                          <span className="tabular-nums">{conn.realtime?.pendingChanges ?? 0}</span>
                         </div>
                         <div>
                           Last sync: {formatDateTime(conn.lastSyncAt)} · Indexed:{' '}
@@ -491,17 +576,28 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
                         <Settings2 className="w-3.5 h-3.5" />
                         <span>Configure</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyId === conn.id}
-                        onClick={() => handleTriggerSync(conn)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${busyId === conn.id ? 'animate-spin' : ''}`}
-                        />
-                        <span>Sync Now</span>
-                      </button>
+                      {conn.provider === 'google_drive' || conn.provider === 'gmail' ? (
+                        <button
+                          type="button"
+                          onClick={() => openConfig(conn)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black text-white text-xs font-medium hover:bg-neutral-800 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Open Live Sync</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyId === conn.id}
+                          onClick={() => handleTriggerSync(conn)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${busyId === conn.id ? 'animate-spin' : ''}`}
+                          />
+                          <span>Sync Now</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -545,7 +641,9 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
                         onClick={() => openConfig(conn)}
                         className="self-start text-xs font-medium text-black hover:underline cursor-pointer"
                       >
-                        Configure scopes &amp; schedule →
+                        {conn.provider === 'google_drive' || conn.provider === 'gmail'
+                          ? 'Connect & test CRUD →'
+                          : 'Configure scopes & schedule →'}
                       </button>
                     </div>
                   );
@@ -602,22 +700,70 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <h2 className="text-lg font-medium text-black">{selectedConnector.name}</h2>
-                    <StatusIndicator status={selectedConnector.status} />
+                    <StatusIndicator
+                      status={
+                        (selectedConnector.provider === 'google_drive' &&
+                          googleDriveLiveConnected) ||
+                        (selectedConnector.provider === 'gmail' && gmailLiveConnected)
+                          ? 'connected'
+                          : selectedConnector.status
+                      }
+                    />
                   </div>
                   <p className="text-xs text-neutral-500 mt-1 leading-relaxed">{selectedConnector.description}</p>
                 </div>
               </div>
-              <button
-                type="button"
-                disabled={busyId === selectedConnector.id}
-                onClick={() => handleTriggerSync(selectedConnector)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-black text-white text-xs font-medium hover:bg-neutral-800 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Run Incremental Sync</span>
-              </button>
+              {selectedConnector.provider !== 'google_drive' &&
+                selectedConnector.provider !== 'gmail' && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyId === selectedConnector.id}
+                    onClick={() => handleTriggerSync(selectedConnector, 'delta_recovery')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-black/15 bg-white text-black text-xs font-medium hover:bg-[#f4f2f1] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <FolderSync className="w-3.5 h-3.5" />
+                    <span>Reconcile Delta</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === selectedConnector.id}
+                    onClick={() => handleTriggerSync(selectedConnector, 'initial')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-black text-white text-xs font-medium hover:bg-neutral-800 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${busyId === selectedConnector.id ? 'animate-spin' : ''}`} />
+                    <span>Full Sync &amp; Subscribe</span>
+                  </button>
+                </div>
+              )}
             </div>
 
+            {selectedConnector.provider === 'google_drive' && (
+              <GoogleDriveLivePanel
+                previewMode={previewMode}
+                onRequireSignIn={onRequireSignIn}
+                onConnectionChange={setGoogleDriveLiveConnected}
+                onSynced={() => {
+                  void refreshFromServer();
+                }}
+                onOpenSearch={() => onNavigate('search')}
+              />
+            )}
+
+            {selectedConnector.provider === 'gmail' && (
+              <GmailLivePanel
+                previewMode={previewMode}
+                onRequireSignIn={onRequireSignIn}
+                onConnectionChange={setGmailLiveConnected}
+                onSynced={() => {
+                  void refreshFromServer();
+                }}
+                onOpenSearch={() => onNavigate('search')}
+              />
+            )}
+
+            {selectedConnector.provider !== 'google_drive' &&
+              selectedConnector.provider !== 'gmail' && (
             <div className="p-4 rounded-xl bg-[#f8f6f5] border border-black/10 space-y-2">
               <div className="flex items-center gap-2 text-xs font-medium text-black">
                 <ShieldCheck className="w-4 h-4 text-[#ea7a3c]" />
@@ -639,35 +785,118 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
                     {envName}
                   </code>
                 ))}
+                {selectedConnector.realtime?.webhookSecretEnvVar && (
+                  <code className="px-2 py-1 rounded bg-white border border-black/10 font-mono-identia text-[11px] text-neutral-700">
+                    {selectedConnector.realtime.webhookSecretEnvVar}{' '}
+                    {selectedConnector.realtime.webhookSecretConfigured ? '✓' : '(webhook secret)'}
+                  </code>
+                )}
               </div>
+              {selectedConnector.realtime?.webhookCallbackPath && (
+                <div className="pt-2 mt-2 border-t border-black/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-700">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-medium text-black">
+                      Native Change Notification ({selectedConnector.realtime.mechanism})
+                    </div>
+                    <div className="font-mono-identia text-[11px] text-neutral-600 break-all">
+                      POST {typeof window !== 'undefined' ? window.location.origin : ''}
+                      {selectedConnector.realtime.webhookCallbackPath}
+                    </div>
+                    <div className="text-neutral-500">
+                      Subscription:{' '}
+                      <span className="capitalize font-medium text-neutral-800">
+                        {selectedConnector.realtime.subscriptionStatus.replace(/_/g, ' ')}
+                      </span>
+                      {selectedConnector.realtime.lastWebhookAt && (
+                        <> · Last webhook: {formatDateTime(selectedConnector.realtime.lastWebhookAt)}</>
+                      )}
+                      {selectedConnector.realtime.subscriptionExpiresAt && (
+                        <> · Expires: {formatDateTime(selectedConnector.realtime.subscriptionExpiresAt)}</>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyId === selectedConnector.id}
+                    onClick={() => handleActivateWebhook(selectedConnector)}
+                    className="px-3 py-1.5 rounded-lg border border-black/15 bg-white hover:bg-[#f4f2f1] text-xs font-medium text-black whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    Register / Renew Webhook
+                  </button>
+                </div>
+              )}
             </div>
+            )}
 
             <div className="space-y-3">
-              <h3 className="text-sm font-medium text-black">
-                Ingestion Scopes (Sites, Channels, Folders, or Mailboxes)
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {(selectedConnector.availableScopes ?? []).map((scope) => (
-                  <label
-                    key={scope}
-                    className="flex items-center gap-2.5 p-3 rounded-xl border border-black/10 hover:bg-[#f8f6f5] text-xs text-black cursor-pointer"
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-medium text-black">
+                  Ingestion Scopes (Sites, Channels, Folders, or Mailboxes)
+                </h3>
+                {!draftScopes.includes('*') && (
+                  <button
+                    type="button"
+                    onClick={() => handleAddCustomScope('*')}
+                    className="text-[11px] font-medium text-neutral-700 hover:text-black underline cursor-pointer"
                   >
-                    <input
-                      type="checkbox"
-                      checked={draftScopes.includes(scope)}
-                      onChange={() => toggleScope(scope)}
-                      className="accent-black shrink-0"
-                    />
-                    <span className="leading-snug">{scope}</span>
-                  </label>
-                ))}
+                    + Allow all accessible scopes (*)
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {Array.from(new Set([...(selectedConnector.availableScopes ?? []), ...draftScopes])).map(
+                  (scope) => (
+                    <label
+                      key={scope}
+                      className="flex items-center gap-2.5 p-3 rounded-xl border border-black/10 hover:bg-[#f8f6f5] text-xs text-black cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={draftScopes.includes(scope)}
+                        onChange={() => toggleScope(scope)}
+                        className="accent-black shrink-0"
+                      />
+                      <span className="leading-snug">
+                        {scope === '*' ? 'All accessible sites / scopes (*)' : scope}
+                      </span>
+                    </label>
+                  ),
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="text"
+                  aria-label="Add custom ingestion scope"
+                  value={customScopeInput}
+                  onChange={(e) => setCustomScopeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddCustomScope();
+                    }
+                  }}
+                  placeholder={
+                    selectedConnector.provider === 'sharepoint'
+                      ? 'Add SharePoint site name or URL segment (e.g. Sales, Engineering, or *)'
+                      : 'Add custom scope name (site, channel, folder, or *)'
+                  }
+                  className="flex-1 min-w-[220px] px-3 py-2 rounded-lg border border-black/15 text-xs text-black bg-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleAddCustomScope()}
+                  disabled={!customScopeInput.trim()}
+                  className="px-3 py-2 rounded-lg border border-black/15 bg-white hover:bg-[#f4f2f1] text-xs font-medium text-black disabled:opacity-40 cursor-pointer"
+                >
+                  Add Scope
+                </button>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-black/10">
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1.5">
-                  Scheduled Incremental Sync Frequency
+                  Fallback Delta Reconciliation Schedule (Primary: Real-Time Webhooks)
                 </label>
                 <select
                   value={draftFreq}
@@ -704,7 +933,14 @@ export const ConnectorsHub: React.FC<ConnectorsHubProps> = ({
               </div>
             </div>
 
-            {selectedConnector.lastError && (
+            {selectedConnector.lastError &&
+              !(
+                (selectedConnector.provider === 'google_drive' ||
+                  selectedConnector.provider === 'gmail') &&
+                (selectedConnector.status === 'connected' ||
+                  googleDriveLiveConnected ||
+                  gmailLiveConnected)
+              ) && (
               <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span>Last sync notice: {selectedConnector.lastError}</span>

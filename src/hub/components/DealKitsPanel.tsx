@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Briefcase,
   CheckCircle2,
@@ -64,6 +64,18 @@ export const DealKitsPanel: React.FC<DealKitsPanelProps> = ({
   const [pickedDocIds, setPickedDocIds] = useState<number[]>([]);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setCreateOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [createOpen]);
 
   const canShareWithTeam = user.role === 'admin' || user.role === 'presales';
 
@@ -399,7 +411,15 @@ export const DealKitsPanel: React.FC<DealKitsPanelProps> = ({
 
       {/* Save Deal Kit Modal */}
       {createOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center atlas-glass-backdrop p-3 sm:p-4 overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Save Deal Kit Shortcut"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCreateOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center atlas-glass-backdrop p-3 sm:p-4 overflow-y-auto"
+        >
           <div className="w-full max-w-xl rounded-2xl border border-slate-200/80 atlas-glass-modal atlas-modal-scroll my-auto glean-modal-enter">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-4 sm:px-5 py-4">
               <div className="min-w-0">

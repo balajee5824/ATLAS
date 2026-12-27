@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { computeUserInitials } from '../../utils/userInitials';
 import {
   AlertCircle,
   Check,
@@ -44,7 +45,14 @@ import {
   PRIORITY_COUNTRIES,
   SERVICE_LINES,
 } from '../../utils/taxonomy';
-import type { HubCategory, HubCollection, HubDocument, HubScreen, HubUser } from '../types';
+import type {
+  HubCategory,
+  HubCollection,
+  HubDocument,
+  HubScreen,
+  HubUser,
+  SourceFreshnessItem,
+} from '../types';
 import {
   DocumentFileIcon,
   StatusIndicator,
@@ -69,6 +77,8 @@ interface EnterpriseSearchProps {
   categories: HubCategory[];
   collections: HubCollection[];
   allDocuments: HubDocument[];
+  sourceFreshness?: SourceFreshnessItem[];
+  syncVersion?: number;
   previewMode: boolean;
   bulkBusy?: boolean;
   onBulkAction?: (payload: BulkActionPayload) => Promise<void> | void;
@@ -98,10 +108,7 @@ function cleanSnippetText(raw: string): string {
 }
 
 function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length === 0) return '1C';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return computeUserInitials(name, '1C');
 }
 
 function getSlugForDoc(doc: HubDocument): string {
@@ -204,6 +211,8 @@ export const EnterpriseSearch: React.FC<EnterpriseSearchProps> = ({
   categories,
   collections,
   allDocuments,
+  sourceFreshness = [],
+  syncVersion = 0,
   previewMode,
   bulkBusy = false,
   onBulkAction,
@@ -532,12 +541,19 @@ export const EnterpriseSearch: React.FC<EnterpriseSearchProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQuery, initialSourceApp]);
 
+  const prevSyncVersionRef = useRef(syncVersion);
   useEffect(() => {
-    if (prevDocCountRef.current === allDocuments.length) return;
+    if (
+      prevDocCountRef.current === allDocuments.length &&
+      prevSyncVersionRef.current === syncVersion
+    ) {
+      return;
+    }
     prevDocCountRef.current = allDocuments.length;
+    prevSyncVersionRef.current = syncVersion;
     runSearch(query, sourceApp, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allDocuments.length]);
+  }, [allDocuments.length, syncVersion]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -888,6 +904,56 @@ export const EnterpriseSearch: React.FC<EnterpriseSearchProps> = ({
             </button>
           )}
         </form>
+
+        {/* Subtle Per-Source Freshness Indicator Strip */}
+        {sourceFreshness.length > 0 && (
+          <div className="max-w-5xl flex items-center gap-3 overflow-x-auto pb-0.5 text-[11px] text-slate-500">
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-600 shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+              <span>Sources</span>
+            </span>
+            {sourceFreshness.map((src) => {
+              const active = sourceApp === src.provider;
+              const ageText = src.lastSyncAt
+                ? `${formatRelativeAge(src.lastSyncAt)}`
+                : src.isConfigured
+                  ? 'ready'
+                  : 'not linked';
+              return (
+                <button
+                  key={src.provider}
+                  type="button"
+                  onClick={() => {
+                    const next = active ? 'all' : src.provider;
+                    setSourceApp(next);
+                    runSearch(query, next, false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    active
+                      ? 'text-[#4C4CDE] font-medium underline underline-offset-4'
+                      : 'hover:text-slate-800'
+                  }`}
+                  title={`${src.name}: ${src.lastSyncAt ? `Last synced ${src.lastSyncAt}` : 'Awaiting credentials'} (${src.mode.replace(/_/g, ' ')})`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      src.hasError
+                        ? 'bg-amber-500'
+                        : src.lastSyncAt && src.isConfigured
+                          ? 'bg-emerald-500'
+                          : src.isConfigured
+                            ? 'bg-sky-500'
+                            : 'bg-slate-300'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{src.name}</span>
+                  <span className="text-slate-400 tabular-nums">{ageText}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Rounded Pill Filter Chips with Checkmark Active States */}
         <div

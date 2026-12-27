@@ -42,6 +42,29 @@ import {
   ensureDatabaseSeeded,
 } from './src/db/seed.ts';
 import {
+  buildPublicRealtimeInfo,
+  ensureConnectorWebhookSubscription,
+  getGraphWebhookClientState,
+  handleMicrosoftGraphNotification,
+  processSingleWebhookEvent,
+  readRealtimeStateMap,
+  registerCacheInvalidator,
+  runConnectorSync,
+  startSubscriptionMaintenance,
+  syncEventHub,
+  type RealtimeStateMap,
+} from './src/lib/realtimeSyncEngine.ts';
+import { registerGoogleDriveRoutes } from './src/lib/googleDriveRoutes.ts';
+import { registerGmailRoutes } from './src/lib/gmailRoutes.ts';
+import {
+  CORE_REALTIME_PROVIDERS,
+  extractAdfText,
+  stripHtmlToPlainText,
+  verifyAtlassianHmacSignature,
+  verifyGraphClientState,
+  verifySlackSignature,
+} from './src/utils/realtimeSync.ts';
+import {
   AccountStatusError,
   deriveDisplayNameFromEmail,
   getOrCreateUser,
@@ -478,13 +501,24 @@ function logAiStageTimings(
   );
 }
 
-function decorateConnector<T extends { provider: string; status: string }>(c: T) {
+function decorateConnector<T extends { provider: string; status: string }>(
+  c: T,
+  realtimeMap?: RealtimeStateMap,
+) {
   const envConfigured = checkConnectorEnvConfigured(c.provider);
+  const oauthConnected =
+    (c.provider === 'google_drive' || c.provider === 'gmail') && c.status === 'connected';
+  const effectiveConfigured = envConfigured || oauthConnected;
+  const preservedStatus =
+    c.status === 'paused' || c.status === 'connected' || c.status === 'error'
+      ? c.status
+      : 'configured';
   return {
     ...c,
     description: CONNECTOR_DESCRIPTIONS[c.provider] ?? 'Enterprise knowledge connector.',
-    isConfigured: envConfigured,
-    status: envConfigured ? (c.status === 'paused' ? 'paused' : 'configured') : 'not_configured',
+    isConfigured: effectiveConfigured,
+    status: effectiveConfigured ? preservedStatus : 'not_configured',
+    realtime: buildPublicRealtimeInfo(c.provider, realtimeMap?.[c.provider] ?? null),
   };
 }
 
@@ -1234,14 +1268,22 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.prod.website-files.com; img-src 'self' data: blob: https:; media-src 'self' https: blob: data:; connect-src 'self' https: wss: ws:;",
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://www.gstatic.com https://accounts.google.com; frame-src 'self' https://project-5b591d88-83fc-48f5-946.firebaseapp.com https://accounts.google.com https://drive.google.com https://docs.google.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.prod.website-files.com; img-src 'self' data: blob: https:; media-src 'self' https: blob: data:; connect-src 'self' https: wss: ws:;",
     );
     if (isHttpsRequest(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     next();
   });
-  app.use(express.json({ limit: '5mb' }));
+  registerCacheInvalidator(invalidateDocumentCache);
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
 
   function createRateLimiter(options: { windowMs: number; max: number; label: string }) {
     const buckets = new Map<string, number[]>();
@@ -1477,6 +1519,10 @@ async function startServer() {
   app.post('/api/auth/persona-login', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
+      if (!isSameOriginAuthRequest(req)) {
+        res.status(403).json({ error: 'Cross-origin persona login rejected.' });
+        return;
+      }
       const personaUid = typeof req.body?.personaUid === 'string' ? req.body.personaUid.trim() : '';
       const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
       const rawFullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
@@ -2168,6 +2214,7 @@ async function startServer() {
         .filter((v) => visibleDocIds.has(v.documentId))
         .map((v) => ({ ...v, content: '' }));
 
+      const previewRealtimeMap = await readRealtimeStateMap().catch(() => ({} as RealtimeStateMap));
       const payload = {
         mode: 'preview',
         user: previewUser,
@@ -2175,7 +2222,7 @@ async function startServer() {
         documents: visibleDocs,
         documentVersions: visibleVersions,
         collections: allCollections,
-        connectors: allConnectors.map(decorateConnector),
+        connectors: allConnectors.map((c) => decorateConnector(c, previewRealtimeMap)),
         syncLogs: allSyncLogs,
         approvalActions: allApprovals,
         notifications: allNotifs
@@ -2306,13 +2353,14 @@ async function startServer() {
 
       void rehydrateDocumentBinariesForDocs(accessibleDocs);
 
+      const bootRealtimeMap = await readRealtimeStateMap().catch(() => ({} as RealtimeStateMap));
       res.json({
         user: dbUser,
         categories: allCats,
         documents: accessibleDocs,
         collections: scopedCollections,
         dealKits: visibleDealKits,
-        connectors: allConnectors.map(decorateConnector),
+        connectors: allConnectors.map((c) => decorateConnector(c, bootRealtimeMap)),
         notifications: userNotifs,
         rolloutMilestones: allMilestones,
         users: allUsers.filter((u) => u.uid !== 'demo-test-admin' || dbUser.uid === 'demo-test-admin'),
@@ -3442,6 +3490,13 @@ async function startServer() {
           if (dbVersionSet.has(key)) continue;
           const resolved = path.resolve(doc.storagePath);
           if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) continue;
+          let fileSize = 0;
+          try {
+            fileSize = fs.statSync(resolved).size;
+          } catch {
+            continue;
+          }
+          if (!fileSize || fileSize > MAX_DB_FILE_BYTES) continue;
           const buf = fs.readFileSync(resolved);
           if (!buf.length || buf.length > MAX_DB_FILE_BYTES) continue;
           const saved = await persistDocumentBinaryToDb({
@@ -3465,6 +3520,13 @@ async function startServer() {
           if (dbVersionSet.has(key)) continue;
           const resolved = path.resolve(ver.storagePath);
           if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) continue;
+          let fileSize = 0;
+          try {
+            fileSize = fs.statSync(resolved).size;
+          } catch {
+            continue;
+          }
+          if (!fileSize || fileSize > MAX_DB_FILE_BYTES) continue;
           const buf = fs.readFileSync(resolved);
           if (!buf.length || buf.length > MAX_DB_FILE_BYTES) continue;
           const saved = await persistDocumentBinaryToDb({
@@ -5307,7 +5369,6 @@ async function startServer() {
       res.json({
         status: 'unconfigured',
         configured: false,
-        serverUrl: null,
         latencyMs: Date.now() - startTime,
         jwtSignedOk: false,
         serverReachable: false,
@@ -5316,13 +5377,26 @@ async function startServer() {
       return;
     }
     try {
+      const parsedOoUrl = new URL(ONLYOFFICE_SERVER_URL);
+      if (parsedOoUrl.protocol !== 'https:' && parsedOoUrl.protocol !== 'http:') {
+        res.json({
+          status: 'unconfigured',
+          configured: false,
+          latencyMs: Date.now() - startTime,
+          jwtSignedOk: false,
+          serverReachable: false,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
       const testJwt = jwt.sign({ test: true }, ONLYOFFICE_JWT_SECRET, { expiresIn: '1m' });
       const decoded = jwt.verify(testJwt, ONLYOFFICE_JWT_SECRET);
       const latencyMs = Date.now() - startTime;
 
       let serverReachable = false;
       try {
-        const headRes = await fetch(`${ONLYOFFICE_SERVER_URL}/web-apps/apps/api/documents/api.js`, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+        const healthTarget = new URL('/web-apps/apps/api/documents/api.js', parsedOoUrl.origin);
+        const headRes = await fetch(healthTarget.toString(), { method: 'HEAD', signal: AbortSignal.timeout(4000) });
         serverReachable = headRes.ok || headRes.status < 500;
       } catch {
         serverReachable = false;
@@ -5331,17 +5405,15 @@ async function startServer() {
       res.json({
         status: serverReachable ? 'healthy' : 'unreachable',
         configured: true,
-        serverUrl: ONLYOFFICE_SERVER_URL,
         latencyMs,
         jwtSignedOk: Boolean(decoded),
         serverReachable,
         timestamp: new Date().toISOString(),
       });
-    } catch (err) {
+    } catch {
       res.json({
         status: 'unreachable',
         configured: true,
-        serverUrl: ONLYOFFICE_SERVER_URL,
         latencyMs: Date.now() - startTime,
         jwtSignedOk: false,
         serverReachable: false,
@@ -5580,6 +5652,7 @@ async function startServer() {
 
       createdDocId = created.id;
       invalidateDocumentCache();
+      syncEventHub.broadcastDocumentUpserted(created);
 
       await db.insert(documentVersions).values({
         documentId: created.id,
@@ -6264,6 +6337,16 @@ async function startServer() {
       }
 
       invalidateDocumentCache();
+      for (const delId of deletedIds) {
+        syncEventHub.broadcastDocumentRemoved({
+          documentId: delId,
+          sourceApp: 'knowledge_library',
+          reason: 'deleted',
+        });
+      }
+      for (const docRow of updatedDocuments) {
+        syncEventHub.broadcastDocumentUpserted(docRow);
+      }
       res.json({
         action,
         updatedCount: action === 'delete' ? deletedIds.length : updatedDocuments.length,
@@ -6410,6 +6493,7 @@ async function startServer() {
         .returning();
 
       invalidateDocumentCache();
+      syncEventHub.broadcastDocumentUpserted(updated);
 
       if (createNewVersion) {
         await db
@@ -6936,6 +7020,7 @@ async function startServer() {
         .returning();
 
       invalidateDocumentCache();
+      syncEventHub.broadcastDocumentUpserted(updated);
 
       await writeAuditLog({
         actorUid: dbUser.uid,
@@ -7775,13 +7860,17 @@ async function startServer() {
   });
 
   const resolveReadableDiskFile = (docRecord?: { storagePath?: string | null; fileName?: string | null }): string | null => {
-    if (docRecord?.storagePath && fs.existsSync(docRecord.storagePath)) {
-      return docRecord.storagePath;
+    if (docRecord?.storagePath) {
+      const resolvedUpload = path.resolve(docRecord.storagePath);
+      if (resolvedUpload.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolvedUpload)) {
+        return resolvedUpload;
+      }
     }
     if (docRecord?.fileName) {
+      const sampleDocsDir = path.resolve(process.cwd(), 'public', 'assets', 'sample-docs');
       const safeBase = path.basename(docRecord.fileName);
-      const sampleCandidate = path.join(process.cwd(), 'public', 'assets', 'sample-docs', safeBase);
-      if (fs.existsSync(sampleCandidate)) {
+      const sampleCandidate = path.resolve(sampleDocsDir, safeBase);
+      if (sampleCandidate.startsWith(sampleDocsDir + path.sep) && fs.existsSync(sampleCandidate)) {
         return sampleCandidate;
       }
     }
@@ -9655,6 +9744,306 @@ async function startServer() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Real-Time Sync Stream (SSE) & Non-Sensitive Source Freshness API
+  // ---------------------------------------------------------------------------
+  app.get('/api/app/sync/stream', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      syncEventHub.register({
+        uid: dbUser.uid,
+        role: dbUser.role,
+        department: dbUser.department,
+        req,
+        res,
+      });
+    } catch (error) {
+      console.error('SSE sync stream error:', error);
+      res.status(500).json({ error: 'Unable to open live sync stream.' });
+    }
+  });
+
+  app.get('/api/app/sync/freshness', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const [allConnectors, realtimeMap] = await Promise.all([
+        db.select().from(connectors).orderBy(connectors.id),
+        readRealtimeStateMap().catch(() => ({} as RealtimeStateMap)),
+      ]);
+      const items = allConnectors
+        .filter((c) =>
+          (CORE_REALTIME_PROVIDERS as readonly string[]).includes(c.provider),
+        )
+        .map((c) => {
+          const dec = decorateConnector(c, realtimeMap);
+          return {
+            provider: c.provider,
+            name: c.name,
+            status: dec.status,
+            isConfigured: dec.isConfigured,
+            lastSyncAt: c.lastSyncAt ? c.lastSyncAt.toISOString() : null,
+            indexedItemsCount: c.indexedItemsCount,
+            mode: dec.realtime.mode,
+            subscriptionStatus: dec.realtime.subscriptionStatus,
+            pendingChanges: dec.realtime.pendingChanges,
+            lastWebhookAt: dec.realtime.lastWebhookAt,
+            hasError: Boolean(dec.realtime.lastError || c.lastError),
+          };
+        });
+      res.json({
+        sources: items,
+        activeClients: syncEventHub.getActiveClientCount(),
+        serverTime: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('Load freshness summary failed:', error);
+      res.status(500).json({ error: 'Failed to load source freshness status.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Native Provider Webhook Endpoints (HMAC / clientState authenticated)
+  // ---------------------------------------------------------------------------
+  const webhookLimiter = createRateLimiter({ windowMs: 60_000, max: 180, label: 'webhooks' });
+
+  app.post('/api/webhooks/microsoft-graph', webhookLimiter, async (req, res) => {
+    const expectedClientState = getGraphWebhookClientState();
+    if (!expectedClientState) {
+      res.status(503).json({ error: 'Microsoft Graph webhook authentication is not configured on the server.' });
+      return;
+    }
+
+    // 1. Microsoft Graph validation handshake
+    const validationToken = typeof req.query.validationToken === 'string' ? req.query.validationToken : '';
+    if (validationToken) {
+      if (validationToken.length > 1024 || /[\r\n]/.test(validationToken)) {
+        res.status(400).json({ error: 'Invalid validationToken.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.status(200).send(validationToken);
+      return;
+    }
+
+    const notificationsList = Array.isArray(req.body?.value) ? req.body.value : [];
+    if (notificationsList.length === 0) {
+      res.status(400).json({ error: 'Invalid Graph notification payload.' });
+      return;
+    }
+
+    let accepted = 0;
+    for (const n of notificationsList.slice(0, 25)) {
+      if (!verifyGraphClientState(String(n?.clientState || ''), expectedClientState)) {
+        res.status(401).json({ error: 'Invalid Graph webhook clientState.' });
+        return;
+      }
+      accepted += 1;
+    }
+
+    // Respond quickly (< 3s) per Microsoft Graph contract while processing delta asynchronously
+    res.status(202).json({ accepted });
+    for (const n of notificationsList.slice(0, 25)) {
+      void handleMicrosoftGraphNotification(n).catch((err) => {
+        console.warn('Graph webhook delta processing failed:', err instanceof Error ? err.message : err);
+      });
+    }
+  });
+
+  app.post('/api/webhooks/slack', webhookLimiter, async (req, res) => {
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body || {}));
+    const signingSecret = (process.env.SLACK_SIGNING_SECRET || '').trim();
+    if (!signingSecret) {
+      res.status(503).json({ error: 'SLACK_SIGNING_SECRET is not configured on the server.' });
+      return;
+    }
+    const ok = verifySlackSignature({
+      rawBody,
+      signingSecret,
+      timestampHeader: String(req.headers['x-slack-request-timestamp'] || ''),
+      signatureHeader: String(req.headers['x-slack-signature'] || ''),
+    });
+    if (!ok) {
+      res.status(401).json({ error: 'Invalid Slack webhook signature.' });
+      return;
+    }
+    if (req.body?.type === 'url_verification' && typeof req.body?.challenge === 'string') {
+      res.status(200).json({ challenge: req.body.challenge });
+      return;
+    }
+
+    const evt = req.body?.event;
+    if (!evt || typeof evt !== 'object') {
+      res.status(200).json({ ok: true });
+      return;
+    }
+    const eventType = String(evt.type || '');
+    const eventId = String(req.body?.event_id || evt.event_ts || '');
+    const fileId = String(evt.file_id || evt.file?.id || evt.ts || '');
+
+    if (!fileId) {
+      res.status(200).json({ ok: true, ignored: true });
+      return;
+    }
+
+    res.status(200).json({ ok: true, queued: true });
+    const isDeleted = eventType === 'file_deleted' || eventType === 'file_unshared';
+    void processSingleWebhookEvent({
+      provider: 'slack',
+      eventId,
+      item: {
+        provider: 'slack',
+        externalId: fileId,
+        title: String(evt.file?.title || evt.file?.name || `Slack item ${fileId}`),
+        fileName: String(evt.file?.name || `${fileId}.txt`),
+        mimeType: String(evt.file?.mimetype || 'text/plain'),
+        fileSize: Number(evt.file?.size || 0),
+        folder: `/Slack/#${String(evt.channel_name || evt.channel || 'general')}`,
+        sourceUrl: String(evt.file?.permalink || ''),
+        content: String(evt.file?.plain_text || evt.file?.preview || evt.text || ''),
+        deleted: isDeleted,
+        permissions: {
+          isDeletedOrRevoked: isDeleted,
+          isPrivate: Boolean(evt.channel_type === 'group' || evt.channel_type === 'im'),
+          isPublicOrgWide: evt.channel_type === 'channel',
+          allowedPrincipals: evt.channel_name ? [`#${evt.channel_name}`] : [],
+        },
+        updatedAt: new Date(),
+      },
+    }).catch((err) => {
+      console.warn('Slack webhook processing error:', err instanceof Error ? err.message : err);
+    });
+  });
+
+  app.post('/api/webhooks/jira', webhookLimiter, async (req, res) => {
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body || {}));
+    const secret = (process.env.JIRA_WEBHOOK_SECRET || '').trim();
+    if (!secret) {
+      res.status(503).json({ error: 'JIRA_WEBHOOK_SECRET is not configured on the server.' });
+      return;
+    }
+    const ok = verifyAtlassianHmacSignature({
+      rawBody,
+      secret,
+      signatureHeader: String(req.headers['x-hub-signature'] || ''),
+    });
+    if (!ok) {
+      res.status(401).json({ error: 'Invalid Jira webhook signature.' });
+      return;
+    }
+
+    const webhookEvent = String(req.body?.webhookEvent || '');
+    const issue = req.body?.issue;
+    const issueKey = String(issue?.key || req.body?.attachment?.id || '');
+    if (!issueKey) {
+      res.status(200).json({ ok: true, ignored: true });
+      return;
+    }
+    const isDeleted = webhookEvent.includes('deleted');
+    const summary = String(issue?.fields?.summary || issueKey);
+    const descText = extractAdfText(issue?.fields?.description);
+    const baseUrl = (process.env.JIRA_BASE_URL || '').trim().replace(/\/+$/, '');
+    const eventId = `jira:${webhookEvent}:${issueKey}:${req.body?.timestamp || Date.now()}`;
+
+    res.status(202).json({ ok: true, queued: true });
+    void processSingleWebhookEvent({
+      provider: 'jira',
+      eventId,
+      item: {
+        provider: 'jira',
+        externalId: issueKey,
+        title: `${issueKey}: ${summary}`,
+        fileName: `${issueKey}.md`,
+        mimeType: 'text/markdown',
+        fileSize: Buffer.byteLength(descText, 'utf8'),
+        folder: `/Jira/${String(issue?.fields?.project?.key || 'Project')}`,
+        sourceUrl: baseUrl ? `${baseUrl}/browse/${encodeURIComponent(issueKey)}` : '',
+        content: `${summary}\n\n${descText}`.trim(),
+        ownerName: issue?.fields?.assignee?.displayName,
+        deleted: isDeleted,
+        permissions: {
+          isDeletedOrRevoked: isDeleted,
+          isPrivate: Boolean(issue?.fields?.security),
+          isPublicOrgWide: !issue?.fields?.security,
+          allowedPrincipals: issue?.fields?.security?.name ? [issue.fields.security.name] : [],
+        },
+        updatedAt: new Date(),
+      },
+    }).catch((err) => {
+      console.warn('Jira webhook processing error:', err instanceof Error ? err.message : err);
+    });
+  });
+
+  app.post('/api/webhooks/confluence', webhookLimiter, async (req, res) => {
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body || {}));
+    const secret = (process.env.CONFLUENCE_WEBHOOK_SECRET || '').trim();
+    if (!secret) {
+      res.status(503).json({ error: 'CONFLUENCE_WEBHOOK_SECRET is not configured on the server.' });
+      return;
+    }
+    const ok = verifyAtlassianHmacSignature({
+      rawBody,
+      secret,
+      signatureHeader: String(req.headers['x-hub-signature'] || ''),
+    });
+    if (!ok) {
+      res.status(401).json({ error: 'Invalid Confluence webhook signature.' });
+      return;
+    }
+
+    const eventName = String(req.body?.event || req.body?.webhookEvent || '');
+    const page = req.body?.page || req.body?.content || req.body?.attachment;
+    const pageId = String(page?.id || '');
+    if (!pageId) {
+      res.status(200).json({ ok: true, ignored: true });
+      return;
+    }
+    const isDeleted =
+      eventName.includes('removed') ||
+      eventName.includes('trashed') ||
+      eventName.includes('deleted') ||
+      page?.status === 'trashed';
+    const title = String(page?.title || `Page ${pageId}`);
+    const bodyHtml = String(page?.body?.storage?.value || '');
+    const content = stripHtmlToPlainText(bodyHtml);
+    const spaceKey = String(page?.spaceKey || page?.space?.key || 'Space');
+    const baseUrl = (process.env.CONFLUENCE_BASE_URL || '').trim().replace(/\/+$/, '');
+    const eventId = `confluence:${eventName}:${pageId}:${page?.version?.number || Date.now()}`;
+    const restricted = Boolean(
+      page?.restrictions?.read?.restrictions?.user?.results?.length ||
+        page?.restrictions?.read?.restrictions?.group?.results?.length,
+    );
+
+    res.status(202).json({ ok: true, queued: true });
+    void processSingleWebhookEvent({
+      provider: 'confluence',
+      eventId,
+      item: {
+        provider: 'confluence',
+        externalId: pageId,
+        title,
+        fileName: `${title.replace(/[^a-z0-9-_]+/gi, '-').slice(0, 60)}.html`,
+        mimeType: 'text/html',
+        fileSize: Buffer.byteLength(content, 'utf8'),
+        folder: `/Confluence/${spaceKey}`,
+        sourceUrl: page?._links?.webui && baseUrl ? `${baseUrl}/wiki${page._links.webui}` : baseUrl,
+        content,
+        deleted: isDeleted,
+        permissions: {
+          isDeletedOrRevoked: isDeleted,
+          isPublicOrgWide: !restricted,
+          isPrivate: restricted,
+        },
+        updatedAt: new Date(),
+      },
+    }).catch((err) => {
+      console.warn('Confluence webhook processing error:', err instanceof Error ? err.message : err);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Admin Connector Management, Real-Time Subscription & Delta Recovery Routes
+  // ---------------------------------------------------------------------------
   app.get('/api/app/connectors', requireAuth, async (req: AuthRequest, res) => {
     try {
       await ensureDatabaseSeeded();
@@ -9663,11 +10052,15 @@ async function startServer() {
         res.status(403).json({ error: 'Only Administrators can view enterprise connector settings.' });
         return;
       }
-      const [allConnectors, logs] = await Promise.all([
+      const [allConnectors, logs, realtimeMap] = await Promise.all([
         db.select().from(connectors).orderBy(connectors.id),
         db.select().from(connectorSyncLogs).orderBy(desc(connectorSyncLogs.createdAt)).limit(60),
+        readRealtimeStateMap().catch(() => ({} as RealtimeStateMap)),
       ]);
-      res.json({ connectors: allConnectors.map(decorateConnector), syncLogs: logs });
+      res.json({
+        connectors: allConnectors.map((c) => decorateConnector(c, realtimeMap)),
+        syncLogs: logs,
+      });
     } catch (error) {
       console.error('Load connectors failed:', error);
       res.status(500).json({ error: 'Failed to load connectors.' });
@@ -9693,19 +10086,43 @@ async function startServer() {
       }
 
       const envConfigured = checkConnectorEnvConfigured(existing.provider);
+      const oauthConnected =
+        (existing.provider === 'google_drive' || existing.provider === 'gmail') &&
+        existing.status === 'connected';
+      const effectiveConfigured = envConfigured || oauthConnected;
       const nextStatus =
         req.body.action === 'pause'
           ? 'paused'
           : req.body.action === 'disconnect'
             ? 'not_configured'
-            : envConfigured
-              ? 'configured'
+            : effectiveConfigured
+              ? existing.status === 'connected' && req.body.action !== 'reconnect'
+                ? 'connected'
+                : envConfigured
+                  ? 'configured'
+                  : 'connected'
               : 'not_configured';
+
+      const sanitizedScopes: string[] = Array.isArray(req.body.selectedScopes)
+        ? Array.from(
+            new Set<string>(
+              (req.body.selectedScopes as unknown[])
+                .filter((s: unknown): s is string => typeof s === 'string')
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0 && s.length <= 120),
+            ),
+          ).slice(0, 50)
+        : existing.selectedScopes;
+
+      const mergedAvailableScopes: string[] = Array.from(
+        new Set<string>([...(existing.availableScopes ?? []), ...sanitizedScopes]),
+      ).slice(0, 60);
 
       const [updated] = await db
         .update(connectors)
         .set({
-          selectedScopes: Array.isArray(req.body.selectedScopes) ? req.body.selectedScopes : existing.selectedScopes,
+          selectedScopes: sanitizedScopes,
+          availableScopes: mergedAvailableScopes,
           syncFrequency: typeof req.body.syncFrequency === 'string' ? req.body.syncFrequency : existing.syncFrequency,
           respectSourcePermissions:
             typeof req.body.respectSourcePermissions === 'boolean'
@@ -9716,7 +10133,8 @@ async function startServer() {
               ? req.body.legacyReadOnly
               : existing.legacyReadOnly,
           status: nextStatus,
-          isConfigured: envConfigured,
+          isConfigured: req.body.action === 'disconnect' ? false : effectiveConfigured,
+          lastError: oauthConnected && req.body.action !== 'disconnect' ? null : existing.lastError,
           updatedAt: new Date(),
         })
         .where(eq(connectors.id, connectorId))
@@ -9740,7 +10158,21 @@ async function startServer() {
         },
       });
 
-      res.json({ connector: decorateConnector(updated) });
+      // Automatically trigger initial full sync + webhook subscription when authorized/reconnected
+      let initialSyncResult = null;
+      if (envConfigured && req.body.action === 'reconnect') {
+        initialSyncResult = await runConnectorSync({
+          connectorId: updated.id,
+          triggerType: 'initial',
+          webhookBaseUrl: process.env.APP_URL,
+        }).catch(() => null);
+      }
+
+      const realtimeMap = await readRealtimeStateMap().catch(() => ({} as RealtimeStateMap));
+      res.json({
+        connector: decorateConnector(updated, realtimeMap),
+        initialSyncResult,
+      });
     } catch (error) {
       console.error('Update connector failed:', error);
       res.status(500).json({ error: 'Failed to update connector configuration.' });
@@ -9748,7 +10180,6 @@ async function startServer() {
   });
 
   app.post('/api/app/connectors/:id/sync', requireAuth, async (req: AuthRequest, res) => {
-    const start = Date.now();
     try {
       const connectorId = Number(req.params.id);
       if (!isPgInt32Id(connectorId)) {
@@ -9760,89 +10191,28 @@ async function startServer() {
         res.status(403).json({ error: 'Administrator privileges required to trigger connector sync.' });
         return;
       }
-      const [conn] = await db.select().from(connectors).where(eq(connectors.id, connectorId)).limit(1);
-      if (!conn) {
-        res.status(404).json({ error: 'Connector not found.' });
+      const mode =
+        req.body?.triggerType === 'initial' || req.body?.triggerType === 'delta_recovery'
+          ? req.body.triggerType
+          : 'manual';
+
+      const result = await runConnectorSync({
+        connectorId,
+        triggerType: mode,
+        webhookBaseUrl: process.env.APP_URL,
+      });
+
+      const [latestLog] = await db
+        .select()
+        .from(connectorSyncLogs)
+        .where(eq(connectorSyncLogs.connectorId, connectorId))
+        .orderBy(desc(connectorSyncLogs.createdAt))
+        .limit(1);
+
+      if (result.status === 'blocked_unconfigured') {
+        res.status(400).json({ error: result.message, syncLog: latestLog, result });
         return;
       }
-
-      const envConfigured = checkConnectorEnvConfigured(conn.provider);
-      if (!envConfigured) {
-        const message = `${conn.name} is not yet configured. Add ${conn.requiredEnvVars.join(', ')} to server Secrets before synchronizing.`;
-        const [log] = await db
-          .insert(connectorSyncLogs)
-          .values({
-            connectorId: conn.id,
-            connectorName: conn.name,
-            status: 'blocked_unconfigured',
-            triggerType: 'manual',
-            itemsScanned: 0,
-            itemsAdded: 0,
-            itemsUpdated: 0,
-            itemsDeleted: 0,
-            durationMs: Date.now() - start,
-            message,
-          })
-          .returning();
-
-        await db
-          .update(connectors)
-          .set({ status: 'not_configured', isConfigured: false, lastError: message, updatedAt: new Date() })
-          .where(eq(connectors.id, conn.id));
-
-        res.status(400).json({ error: message, syncLog: log });
-        return;
-      }
-
-      let itemsScanned = 0;
-      const itemsAdded = 0;
-      let syncMessage = `Verified ${conn.name} credentials and completed incremental check across ${conn.selectedScopes.length} selected scope(s).`;
-
-      if (conn.provider === 'slack' && process.env.SLACK_BOT_TOKEN) {
-        const slackRes = await fetch('https://slack.com/api/conversations.list?limit=10', {
-          headers: { Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}` },
-        });
-        const slackData = (await slackRes.json()) as { ok?: boolean; channels?: Array<{ name: string }>; error?: string };
-        if (!slackData.ok) throw new Error(`Slack API error: ${slackData.error || 'unauthorized'}`);
-        itemsScanned = slackData.channels?.length ?? 0;
-        syncMessage = `Connected to Slack API and scanned ${itemsScanned} workspace channels.`;
-      } else if (conn.provider === 'google_drive' && process.env.GOOGLE_WORKSPACE_ACCESS_TOKEN) {
-        const driveRes = await fetch('https://www.googleapis.com/drive/v3/files?pageSize=10&fields=files(id,name,mimeType,webViewLink)', {
-          headers: { Authorization: `Bearer ${process.env.GOOGLE_WORKSPACE_ACCESS_TOKEN}` },
-        });
-        if (!driveRes.ok) throw new Error(`Google Drive API returned HTTP ${driveRes.status}`);
-        const driveData = (await driveRes.json()) as { files?: Array<{ id: string }> };
-        itemsScanned = driveData.files?.length ?? 0;
-        syncMessage = `Connected to Google Drive API and scanned ${itemsScanned} accessible files.`;
-      }
-
-      const [log] = await db
-        .insert(connectorSyncLogs)
-        .values({
-          connectorId: conn.id,
-          connectorName: conn.name,
-          status: 'success',
-          triggerType: 'manual',
-          itemsScanned,
-          itemsAdded,
-          itemsUpdated: 0,
-          itemsDeleted: 0,
-          durationMs: Date.now() - start,
-          message: syncMessage,
-        })
-        .returning();
-
-      await db
-        .update(connectors)
-        .set({
-          status: 'connected',
-          isConfigured: true,
-          lastSyncAt: new Date(),
-          lastError: null,
-          indexedItemsCount: conn.indexedItemsCount + itemsAdded,
-          updatedAt: new Date(),
-        })
-        .where(eq(connectors.id, conn.id));
 
       await writeAuditLog({
         actorUid: dbUser.uid,
@@ -9850,15 +10220,106 @@ async function startServer() {
         actorEmail: dbUser.email,
         action: 'connector.synced',
         resourceType: 'connector',
-        resourceId: String(conn.id),
-        details: { provider: conn.provider, itemsScanned, itemsAdded },
+        resourceId: String(connectorId),
+        details: {
+          provider: result.provider,
+          triggerType: result.triggerType,
+          itemsScanned: result.itemsScanned,
+          itemsAdded: result.itemsAdded,
+          itemsUpdated: result.itemsUpdated,
+          itemsDeleted: result.itemsDeleted,
+          itemsSkippedScope: result.itemsSkippedScope,
+        },
       });
 
-      res.json({ syncLog: log });
+      res.json({ syncLog: latestLog, result });
     } catch (error) {
       console.error('Connector sync error:', error);
-      res.status(500).json({ error: 'Connector sync failed.' });
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Connector sync failed.',
+      });
     }
+  });
+
+  app.post('/api/app/connectors/:id/subscribe', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const connectorId = Number(req.params.id);
+      if (!isPgInt32Id(connectorId)) {
+        res.status(400).json({ error: 'Invalid connector ID.' });
+        return;
+      }
+      const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      if (!hasPermission(dbUser.role, 'manage_settings')) {
+        res.status(403).json({ error: 'Administrator privileges required to manage webhooks.' });
+        return;
+      }
+      const [conn] = await db.select().from(connectors).where(eq(connectors.id, connectorId)).limit(1);
+      if (!conn) {
+        res.status(404).json({ error: 'Connector not found.' });
+        return;
+      }
+      const subscription = await ensureConnectorWebhookSubscription(conn.provider, process.env.APP_URL);
+      const realtimeMap = await readRealtimeStateMap().catch(() => ({} as RealtimeStateMap));
+      res.json({
+        subscription,
+        connector: decorateConnector(conn, realtimeMap),
+      });
+    } catch (error) {
+      console.error('Webhook subscription failed:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to register webhook subscription.',
+      });
+    }
+  });
+
+  app.post('/api/app/connectors/:id/reconcile', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const connectorId = Number(req.params.id);
+      if (!isPgInt32Id(connectorId)) {
+        res.status(400).json({ error: 'Invalid connector ID.' });
+        return;
+      }
+      const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      if (!hasPermission(dbUser.role, 'manage_settings')) {
+        res.status(403).json({ error: 'Administrator privileges required to run delta recovery.' });
+        return;
+      }
+      const result = await runConnectorSync({
+        connectorId,
+        triggerType: 'delta_recovery',
+        webhookBaseUrl: process.env.APP_URL,
+      });
+      const [latestLog] = await db
+        .select()
+        .from(connectorSyncLogs)
+        .where(eq(connectorSyncLogs.connectorId, connectorId))
+        .orderBy(desc(connectorSyncLogs.createdAt))
+        .limit(1);
+      if (result.status === 'blocked_unconfigured') {
+        res.status(400).json({ error: result.message, syncLog: latestLog, result });
+        return;
+      }
+      res.json({ syncLog: latestLog, result });
+    } catch (error) {
+      console.error('Delta recovery failed:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Delta recovery failed.',
+      });
+    }
+  });
+
+  registerGoogleDriveRoutes(app, {
+    requireAuth,
+    getOrCreateUser,
+    writeAuditLog,
+    invalidateDocumentCache,
+  });
+
+  registerGmailRoutes(app, {
+    requireAuth,
+    getOrCreateUser,
+    writeAuditLog,
+    invalidateDocumentCache,
   });
 
   app.patch('/api/app/migration/:id', requireAuth, async (req: AuthRequest, res) => {
@@ -10879,7 +11340,11 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`1CH ATLAS server running on http://0.0.0.0:${PORT}`);
-    void syncDocumentBinariesWithPostgres();
+    // Defer binary sync past the initial pre-warm window so health checks & first paint are instant
+    setTimeout(() => {
+      void syncDocumentBinariesWithPostgres();
+    }, 10_000).unref?.();
+    startSubscriptionMaintenance();
   });
   // Align Node HTTP keep-alive & request timeouts with GCP Cloud Run / reverse-proxy pools
   // so idle pooled sockets are never closed mid-POST upload (prevents ERR_CONNECTION_RESET).
@@ -10896,6 +11361,9 @@ async function startServer() {
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
+  });
 }
 
 startServer().catch((err) => {

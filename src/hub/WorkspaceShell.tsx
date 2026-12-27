@@ -33,6 +33,7 @@ import {
   onSessionExpired,
   restoreSessionOnBoot,
 } from '../lib/firebase';
+import { computeUserInitials } from '../utils/userInitials';
 import { AccountBlockedError, hubApi, onAccountStatusBlocked } from './api';
 import { loadDemoDocuments } from './lib/demoStorage';
 import { clearPptxThumbnailCache } from './components/PptxSlideThumbnail';
@@ -59,6 +60,7 @@ import type {
   HubScreen,
   HubSyncLog,
   HubUser,
+  SourceFreshnessItem,
 } from './types';
 import type { CitationTargetContext } from '../utils/citationMatch';
 import {
@@ -189,10 +191,7 @@ const KNOWLEDGE_SUBTABS: Array<{ id: HubScreen; label: string }> = [
 ];
 
 function getInitials(name?: string | null): string {
-  if (!name) return '1C';
-  const parts = name.trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return computeUserInitials(name, '1C');
 }
 
 const SCREEN_PAGE_TITLES: Record<HubScreen, string> = {
@@ -300,6 +299,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   const [documentVersions, setDocumentVersions] = useState<HubDocumentVersion[]>([]);
   const [connectors, setConnectors] = useState<HubConnector[]>([]);
   const [syncLogs, setSyncLogs] = useState<HubSyncLog[]>([]);
+  const [sourceFreshness, setSourceFreshness] = useState<SourceFreshnessItem[]>([]);
+  const [searchSyncVersion, setSearchSyncVersion] = useState(0);
   const [approvalActions, setApprovalActions] = useState<HubApprovalAction[]>([]);
   const [notifications, setNotifications] = useState<HubNotification[]>([]);
   const [rolloutMilestones, setRolloutMilestones] = useState<HubRolloutMilestone[]>([]);
@@ -403,6 +404,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         setDrawerOpen(false);
         setNotifOpen(false);
         setHelpOpen(false);
+        setPersonaModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -489,7 +491,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             hasPermission(boot.user.role, 'request_localization');
           const canFetchInsights =
             boot.user.role === 'admin' || boot.user.permissions?.canAccessInsights !== false;
-          const [connRes, govRes, analyticsRes, adminRes, colRes] = await Promise.all([
+          const [connRes, govRes, analyticsRes, adminRes, colRes, freshRes] = await Promise.all([
             canFetchAdmin
               ? hubApi.getConnectors().catch(() => ({ connectors: [] as HubConnector[], syncLogs: [] as HubSyncLog[] }))
               : Promise.resolve({ connectors: [] as HubConnector[], syncLogs: [] as HubSyncLog[] }),
@@ -507,8 +509,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             canFetchInsights ? hubApi.getAnalytics().catch(() => null) : Promise.resolve(null),
             canFetchAdmin ? hubApi.getAdmin().catch(() => null) : Promise.resolve(null),
             hubApi.getCollections().catch(() => ({ collections: [] as HubCollection[] })),
+            hubApi.getSyncFreshness().catch(() => ({ sources: [] as SourceFreshnessItem[] })),
           ]);
           if (!active) return;
+          if (freshRes.sources.length > 0) setSourceFreshness(freshRes.sources);
           setHubUser(boot.user);
           setCategories(
             adminRes?.categories?.length ? adminRes.categories : boot.categories,
@@ -562,6 +566,101 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       active = false;
     };
   }, [sessionActive, sessionVersion, previewMode, hubUser?.status, hubUser?.role]);
+
+  // Live SSE real-time sync listener (updates docs, active search, & freshness indicators instantly)
+  useEffect(() => {
+    if (!sessionActive || previewMode || !hubUser) return;
+    if (String(hubUser.status || '').toLowerCase() === 'pending' || isPendingRole(hubUser.role)) {
+      return;
+    }
+
+    let cancelled = false;
+    let attempt = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    const connect = async () => {
+      if (cancelled) return;
+      controller = new AbortController();
+      try {
+        await hubApi.subscribeSyncStream(
+          {
+            onConnected: () => {
+              attempt = 0;
+              void hubApi
+                .getSyncFreshness()
+                .then((res) => {
+                  if (!cancelled && res.sources) setSourceFreshness(res.sources);
+                })
+                .catch(() => {});
+            },
+            onStatus: (payload) => {
+              if (cancelled) return;
+              setConnectors((prev) =>
+                prev.map((c) =>
+                  c.id === payload.connectorId || c.provider === payload.provider
+                    ? {
+                        ...c,
+                        status: payload.status,
+                        lastSyncAt: payload.lastSyncAt,
+                        indexedItemsCount: payload.indexedItemsCount,
+                        realtime: payload.realtime ?? c.realtime,
+                      }
+                    : c,
+                ),
+              );
+              setSourceFreshness((prev) =>
+                prev.map((s) =>
+                  s.provider === payload.provider
+                    ? {
+                        ...s,
+                        status: payload.status,
+                        lastSyncAt: payload.lastSyncAt,
+                        indexedItemsCount: payload.indexedItemsCount,
+                        mode: payload.realtime?.mode ?? s.mode,
+                        subscriptionStatus:
+                          payload.realtime?.subscriptionStatus ?? s.subscriptionStatus,
+                        pendingChanges: payload.realtime?.pendingChanges ?? s.pendingChanges,
+                        lastWebhookAt: payload.realtime?.lastWebhookAt ?? s.lastWebhookAt,
+                        hasError: Boolean(payload.realtime?.lastError),
+                      }
+                    : s,
+                ),
+              );
+            },
+            onDocumentUpserted: (payload) => {
+              if (cancelled || !payload?.document?.id) return;
+              setDocuments((prev) => upsertDocumentById(prev, payload.document));
+              setSearchSyncVersion((v) => v + 1);
+            },
+            onDocumentRemoved: (payload) => {
+              if (cancelled || typeof payload?.documentId !== 'number') return;
+              setDocuments((prev) => prev.filter((d) => d.id !== payload.documentId));
+              setSearchSyncVersion((v) => v + 1);
+            },
+          },
+          controller.signal,
+        );
+      } catch {
+        // Reconnect below unless unmounted
+      }
+      if (!cancelled) {
+        const delayMs = Math.min(30_000, 1_500 * Math.pow(2, attempt));
+        attempt += 1;
+        reconnectTimer = setTimeout(() => {
+          void connect();
+        }, delayMs);
+      }
+    };
+
+    void connect();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      controller?.abort();
+    };
+  }, [sessionActive, previewMode, hubUser?.uid, hubUser?.status, hubUser?.role]);
 
   useEffect(() => {
     if (!hubUser) return;
@@ -1939,6 +2038,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   allDocuments={documents}
                   categories={categories}
                   collections={collections}
+                  sourceFreshness={sourceFreshness}
+                  syncVersion={searchSyncVersion}
                   previewMode={previewMode && !sessionActive}
                   bulkBusy={bulkBusy}
                   onBulkAction={handleBulkDocumentAction}

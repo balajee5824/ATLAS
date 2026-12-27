@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { computeUserInitials } from '../../utils/userInitials';
 import {
   AlertCircle,
   ArrowLeft,
@@ -103,13 +104,7 @@ interface PersonaLoginViewProps {
 }
 
 function getInitials(name: string): string {
-  return name
-    .trim()
-    .split(/\s+/)
-    .map((p) => p[0])
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
+  return computeUserInitials(name, '1C');
 }
 
 export const PersonaLoginView: React.FC<PersonaLoginViewProps> = ({

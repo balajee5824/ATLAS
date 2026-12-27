@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { computeUserInitials } from '../../utils/userInitials';
 import {
   AlertCircle,
   ArrowRight,
@@ -97,10 +98,7 @@ const ROTATING_CHAT_TOPICS = [
 ];
 
 function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length === 0) return '1C';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return computeUserInitials(name, '1C');
 }
 
 function renderTemplateWithVarChips(text: string): React.ReactNode {
