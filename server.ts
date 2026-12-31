@@ -66,12 +66,28 @@ import {
 } from './src/utils/realtimeSync.ts';
 import {
   AccountStatusError,
+  createCustomOrgTeam,
+  createInvitedUserWithDirectory,
   deriveDisplayNameFromEmail,
+  findOrgDirectoryPersonByEmailOrUserUid,
   getOrCreateUser,
+  listOrgTeams,
+  loadVisibleOrgDirectory,
   normalizeUserStatus,
+  reconcileExpiredInvites,
   resolveUserSignIn,
+  runActiveUsersDirectoryBackfill,
   writeAuditLog,
 } from './src/db/repository.ts';
+import {
+  formatInviteConfirmationMessage,
+  normalizeDirectoryStatus,
+  normalizeEmail,
+  normalizeTeamName,
+  parseBulkInviteRows,
+  validateDeactivationReassignment,
+  validateTeamAndManagerAssignment,
+} from './src/utils/peopleOnboarding.ts';
 import {
   requireAuth,
   requireAuthenticatedIdentity,
@@ -194,7 +210,9 @@ import {
 } from './src/utils/taxonomy.ts';
 import { validateUploadFile } from './src/utils/uploadQueue.ts';
 
-const parsedPort = Number(process.env.PORT);
+// Use APP_PORT (default 3000) instead of PORT so reverse-proxy environments (where PORT=8080
+// belongs to nginx) do not cause EADDRINUSE or break the port-3000 dev server proxy.
+const parsedPort = Number(process.env.APP_PORT);
 const PORT =
   Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
@@ -1915,6 +1933,7 @@ async function startServer() {
       }
 
       let graphMe: Record<string, unknown> | null = null;
+      let graphManagerEmail = '';
       if (tokenData.access_token) {
         try {
           const meRes = await fetch(
@@ -1931,6 +1950,29 @@ async function startServer() {
           }
         } catch (graphErr) {
           console.warn('Microsoft Graph /me lookup failed; falling back to id_token claims:', graphErr);
+        }
+
+        // Best-effort lookup of reporting manager from Microsoft Graph (/me/manager)
+        try {
+          const mgrRes = await fetch(
+            'https://graph.microsoft.com/v1.0/me/manager?$select=id,displayName,mail,userPrincipalName',
+            {
+              headers: {
+                Authorization: `Bearer ${tokenData.access_token}`,
+                Accept: 'application/json',
+              },
+            },
+          );
+          if (mgrRes.ok) {
+            const mgrJson = (await mgrRes.json().catch(() => null)) as Record<string, unknown> | null;
+            const candidate =
+              (typeof mgrJson?.mail === 'string' && mgrJson.mail.trim()) ||
+              (typeof mgrJson?.userPrincipalName === 'string' && mgrJson.userPrincipalName.trim()) ||
+              '';
+            graphManagerEmail = normalizeEmail(candidate);
+          }
+        } catch {
+          // Graceful fallback: manager may be unset or scope unavailable -> user goes to Unassigned
         }
       }
 
@@ -1953,27 +1995,46 @@ async function startServer() {
         fullName: profile.fullName,
         department: profile.department,
         jobTitle: profile.jobTitle,
+        managerEmail: graphManagerEmail || undefined,
+        officeLocation:
+          typeof graphMe?.officeLocation === 'string' ? graphMe.officeLocation.trim() : undefined,
       });
       const dbUser = resolution.user;
 
-      if (resolution.transition === 'created_pending') {
+      if (resolution.transition === 'created_pending' || resolution.needsAdminOrgDetails) {
         const adminUsers = await db
           .select({ uid: users.uid, email: users.email })
           .from(users)
           .where(and(eq(users.role, 'admin'), eq(users.status, 'active')));
         for (const admin of adminUsers) {
-          await db.insert(notifications).values({
-            recipientUid: admin.uid,
-            recipientEmail: admin.email,
-            eventType: 'user_pending_approval',
-            title: `New user awaiting approval: ${dbUser.fullName}`,
-            message: `${dbUser.email} signed in with Microsoft without an invitation and is awaiting role assignment in User Management.`,
-            documentId: null,
-            channel: 'in_app',
-            emailStatus: 'queued',
-            targetScreen: 'admin-users',
-            isRead: false,
-          });
+          if (resolution.transition === 'created_pending') {
+            await db.insert(notifications).values({
+              recipientUid: admin.uid,
+              recipientEmail: admin.email,
+              eventType: 'user_pending_approval',
+              title: `New user awaiting approval: ${dbUser.fullName}`,
+              message: `${dbUser.email} signed in with Microsoft without an invitation and is awaiting role assignment in User Management.`,
+              documentId: null,
+              channel: 'in_app',
+              emailStatus: 'queued',
+              targetScreen: 'admin-users',
+              isRead: false,
+            });
+          }
+          if (resolution.needsAdminOrgDetails) {
+            await db.insert(notifications).values({
+              recipientUid: admin.uid,
+              recipientEmail: admin.email,
+              eventType: 'org_unassigned_user',
+              title: `Complete org details for ${dbUser.fullName}`,
+              message: `${dbUser.fullName} (${dbUser.email}) joined via Microsoft sign-in and was added to "Unassigned". Assign their Team and Reporting Manager in People.`,
+              documentId: null,
+              channel: 'in_app',
+              emailStatus: 'queued',
+              targetScreen: 'directory',
+              isRead: false,
+            });
+          }
         }
       }
 
@@ -2214,9 +2275,12 @@ async function startServer() {
           country: r.country,
           location: r.location,
           role: r.role,
+          status: r.status,
+          userUid: r.userUid,
+          createdByInvite: r.createdByInvite,
           photoUrl: r.photoUrl,
         })),
-        { throwOnViolation: false },
+        { throwOnViolation: false, excludeDeactivated: true },
       );
 
       const previewUser = {
@@ -2347,6 +2411,9 @@ async function startServer() {
         db.select().from(orgSettings).where(eq(orgSettings.key, 'organization')).limit(1),
       ]);
 
+      await reconcileExpiredInvites().catch((err) => {
+        console.warn('Expired invite reconciliation skipped during bootstrap:', err);
+      });
       const validatedOrgDirectory = validateOrgDirectoryEntries(
         allOrgDirectory.map((r) => ({
           id: r.id,
@@ -2360,9 +2427,12 @@ async function startServer() {
           country: r.country,
           location: r.location,
           role: r.role,
+          status: r.status,
+          userUid: r.userUid,
+          createdByInvite: r.createdByInvite,
           photoUrl: r.photoUrl,
         })),
-        { throwOnViolation: false },
+        { throwOnViolation: false, excludeDeactivated: true },
       );
 
       await ensureReviewDueNotifications(allDocs);
@@ -2418,28 +2488,347 @@ async function startServer() {
   app.get('/api/app/org-directory', requireAuth, async (_req: AuthRequest, res) => {
     try {
       await ensureDatabaseSeeded();
-      const rows = await db.select().from(orgDirectory).orderBy(orgDirectory.fullName);
-      const validated = validateOrgDirectoryEntries(
-        rows.map((r) => ({
-          id: r.id,
-          uid: r.uid,
-          fullName: r.fullName,
-          jobTitle: r.jobTitle,
-          department: r.department,
-          email: r.email,
-          verified: r.verified,
-          managerUid: r.managerUid,
-          country: r.country,
-          location: r.location,
-          role: r.role,
-          photoUrl: r.photoUrl,
-        })),
-        { throwOnViolation: false },
-      );
+      const validated = await loadVisibleOrgDirectory();
       res.json({ orgDirectory: validated });
     } catch (error) {
       console.error('List org directory failed:', error);
       res.status(500).json({ error: 'Failed to load organization directory.' });
+    }
+  });
+
+  app.get('/api/app/org-teams', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const { teams } = await listOrgTeams();
+      res.json({ teams });
+    } catch (error) {
+      console.error('List org teams failed:', error);
+      res.status(500).json({ error: 'Failed to load teams.' });
+    }
+  });
+
+  app.post('/api/app/org-teams', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const actor = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      if (!hasPermission(actor.role, 'manage_users')) {
+        res.status(403).json({ error: 'Only Admins can add new teams.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' ? req.body.name : '';
+      const leadUid = typeof req.body?.leadUid === 'string' ? req.body.leadUid : undefined;
+      const result = await createCustomOrgTeam({
+        name,
+        leadUid,
+        actor: { uid: actor.uid, fullName: actor.fullName, email: actor.email },
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+
+      res.status(201).json({ team: result.team, teams: result.teams });
+    } catch (error) {
+      console.error('Create org team failed:', error);
+      res.status(500).json({ error: 'Failed to create team.' });
+    }
+  });
+
+  app.patch('/api/app/org-directory/:uid', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const actor = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      if (!hasPermission(actor.role, 'manage_users')) {
+        res.status(403).json({ error: 'Only Admins can edit organization team and reporting lines.' });
+        return;
+      }
+
+      const targetOrgUid = String(req.params.uid || '').trim();
+      if (!targetOrgUid) {
+        res.status(400).json({ error: 'Invalid person identifier.' });
+        return;
+      }
+
+      const allOrgRows = await db.select().from(orgDirectory);
+      const existingOrg = allOrgRows.find((r) => r.uid === targetOrgUid);
+      if (!existingOrg) {
+        res.status(404).json({ error: 'Person not found in the organization directory.' });
+        return;
+      }
+
+      const linkedUsers = await db
+        .select()
+        .from(users)
+        .where(
+          existingOrg.userUid
+            ? or(
+                eq(users.uid, existingOrg.userUid),
+                sql`lower(trim(${users.email})) = ${normalizeEmail(existingOrg.email)}`,
+              )
+            : sql`lower(trim(${users.email})) = ${normalizeEmail(existingOrg.email)}`,
+        )
+        .limit(1);
+      const linkedUser = linkedUsers[0] ?? null;
+
+      const rawStatus =
+        typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : undefined;
+      const nextStatus =
+        rawStatus === 'deactivated' || rawStatus === 'inactive'
+          ? 'deactivated'
+          : rawStatus === 'active'
+            ? 'active'
+            : normalizeDirectoryStatus(existingOrg.status);
+
+      const isDeactivating =
+        nextStatus === 'deactivated' && normalizeDirectoryStatus(existingOrg.status) !== 'deactivated';
+
+      if (isDeactivating && linkedUser && linkedUser.id === actor.id) {
+        res.status(400).json({ error: 'You cannot deactivate your own Admin account.' });
+        return;
+      }
+
+      if (
+        isDeactivating &&
+        linkedUser &&
+        linkedUser.role === 'admin' &&
+        normalizeUserStatus(linkedUser.status) === 'active'
+      ) {
+        const activeAdmins = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(and(eq(users.role, 'admin'), eq(users.status, 'active')));
+        if (activeAdmins.length <= 1) {
+          res.status(400).json({ error: 'At least one active Admin must remain in the workspace.' });
+          return;
+        }
+      }
+
+      let reassignment: {
+        directReports: Array<{ uid: string; fullName: string }>;
+        newManager: { uid: string; fullName: string } | null;
+      } = { directReports: [], newManager: null };
+
+      if (isDeactivating) {
+        const check = validateDeactivationReassignment({
+          actorRole: actor.role,
+          targetUid: existingOrg.uid,
+          reassignReportsToUid:
+            typeof req.body?.reassignReportsToUid === 'string'
+              ? req.body.reassignReportsToUid
+              : undefined,
+          orgPeople: allOrgRows,
+        });
+        if (!check.ok) {
+          res.status(check.status).json({
+            error: check.error,
+            code: check.code,
+            directReports: check.directReports,
+          });
+          return;
+        }
+        reassignment = {
+          directReports: check.directReports.map((r) => ({ uid: r.uid, fullName: r.fullName })),
+          newManager: check.newManager
+            ? { uid: check.newManager.uid, fullName: check.newManager.fullName }
+            : null,
+        };
+      }
+
+      const teamProvided = req.body?.team !== undefined || req.body?.department !== undefined;
+      const managerProvided =
+        req.body?.managerUid !== undefined || req.body?.isTopOfOrg !== undefined;
+
+      let nextDepartment = existingOrg.department;
+      let nextManagerUid = existingOrg.managerUid;
+      let nextManagerName: string | null =
+        allOrgRows.find((p) => p.uid === existingOrg.managerUid)?.fullName ?? null;
+
+      if (teamProvided || managerProvided) {
+        const candidateTeam =
+          typeof req.body?.team === 'string'
+            ? req.body.team
+            : typeof req.body?.department === 'string'
+              ? req.body.department
+              : existingOrg.department;
+        const candidateManagerUid =
+          req.body?.isTopOfOrg === true
+            ? ''
+            : typeof req.body?.managerUid === 'string'
+              ? req.body.managerUid
+              : existingOrg.managerUid;
+        const isTopOfOrg =
+          req.body?.isTopOfOrg === true || (managerProvided && candidateManagerUid.trim() === '');
+
+        const validation = validateTeamAndManagerAssignment({
+          actorRole: actor.role,
+          targetUid: existingOrg.uid,
+          targetEmail: existingOrg.email,
+          team: candidateTeam,
+          managerUid: candidateManagerUid,
+          isTopOfOrg,
+          orgPeople: allOrgRows,
+        });
+
+        if (!validation.ok) {
+          res.status(validation.status).json({ error: validation.error, code: validation.code });
+          return;
+        }
+        nextDepartment = validation.normalizedTeam;
+        nextManagerUid = validation.normalizedManagerUid;
+        nextManagerName = validation.manager?.fullName ?? null;
+      }
+
+      const nextJobTitle =
+        typeof req.body?.jobTitle === 'string' && req.body.jobTitle.trim()
+          ? req.body.jobTitle.trim()
+          : existingOrg.jobTitle;
+      const nextFullName =
+        typeof req.body?.fullName === 'string' && req.body.fullName.trim()
+          ? req.body.fullName.trim()
+          : existingOrg.fullName;
+
+      const oldManagerName =
+        allOrgRows.find((p) => p.uid === existingOrg.managerUid)?.fullName ?? null;
+      const now = new Date();
+
+      const { updatedOrg, updatedUser } = await db.transaction(async (tx) => {
+        // Reassign direct reports first when deactivating a manager
+        if (isDeactivating && reassignment.directReports.length > 0 && reassignment.newManager) {
+          for (const report of reassignment.directReports) {
+            await tx
+              .update(orgDirectory)
+              .set({ managerUid: reassignment.newManager.uid, updatedAt: now })
+              .where(eq(orgDirectory.uid, report.uid));
+
+            const reportRow = allOrgRows.find((r) => r.uid === report.uid);
+            if (reportRow) {
+              await tx
+                .update(users)
+                .set({ managerUid: reassignment.newManager.uid })
+                .where(
+                  reportRow.userUid
+                    ? or(
+                        eq(users.uid, reportRow.userUid),
+                        sql`lower(trim(${users.email})) = ${normalizeEmail(reportRow.email)}`,
+                      )
+                    : sql`lower(trim(${users.email})) = ${normalizeEmail(reportRow.email)}`,
+                );
+            }
+          }
+        }
+
+        // Team & manager edits NEVER change the person's access role
+        const [savedOrg] = await tx
+          .update(orgDirectory)
+          .set({
+            fullName: nextFullName,
+            jobTitle: nextJobTitle,
+            department: nextDepartment,
+            managerUid: nextManagerUid,
+            status: nextStatus,
+            updatedAt: now,
+          })
+          .where(eq(orgDirectory.id, existingOrg.id))
+          .returning();
+
+        let savedUser: typeof users.$inferSelect | null = null;
+        if (linkedUser) {
+          const [u] = await tx
+            .update(users)
+            .set({
+              fullName: nextFullName,
+              jobTitle: nextJobTitle,
+              department: nextDepartment,
+              managerUid: nextManagerUid,
+              status: isDeactivating
+                ? 'deactivated'
+                : rawStatus === 'active'
+                  ? 'active'
+                  : linkedUser.status,
+            })
+            .where(eq(users.id, linkedUser.id))
+            .returning();
+          savedUser = u;
+        }
+
+        return { updatedOrg: savedOrg, updatedUser: savedUser };
+      });
+
+      await writeAuditLog({
+        actorUid: actor.uid,
+        actorName: actor.fullName,
+        actorEmail: actor.email,
+        action: isDeactivating ? 'org_directory.deactivated' : 'org_directory.updated',
+        resourceType: 'org_directory',
+        resourceId: updatedOrg.uid,
+        details: {
+          email: updatedOrg.email,
+          oldValue: {
+            fullName: existingOrg.fullName,
+            jobTitle: existingOrg.jobTitle,
+            department: existingOrg.department,
+            managerUid: existingOrg.managerUid,
+            managerName: oldManagerName,
+            status: existingOrg.status,
+          },
+          newValue: {
+            fullName: updatedOrg.fullName,
+            jobTitle: updatedOrg.jobTitle,
+            department: updatedOrg.department,
+            managerUid: updatedOrg.managerUid,
+            managerName: nextManagerName,
+            status: updatedOrg.status,
+            reassignedDirectReports: reassignment.directReports.map((r) => r.uid),
+            reassignedToManagerUid: reassignment.newManager?.uid ?? null,
+          },
+        },
+      });
+
+      const [freshOrgDirectory, freshUsers] = await Promise.all([
+        loadVisibleOrgDirectory(),
+        db.select().from(users).orderBy(users.fullName),
+      ]);
+
+      res.json({
+        person: updatedOrg,
+        user: updatedUser,
+        orgDirectory: freshOrgDirectory,
+        users: freshUsers.filter((u) => u.uid !== 'demo-test-admin' || actor.uid === 'demo-test-admin'),
+      });
+    } catch (error) {
+      console.error('Update org directory person failed:', error);
+      res.status(500).json({ error: 'Failed to update person.' });
+    }
+  });
+
+  app.post('/api/app/admin/org-directory/backfill', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureDatabaseSeeded();
+      const actor = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
+      if (!hasPermission(actor.role, 'manage_users')) {
+        res.status(403).json({ error: 'Only Admins can run the People directory backfill.' });
+        return;
+      }
+      const result = await runActiveUsersDirectoryBackfill();
+      const freshOrgDirectory = await loadVisibleOrgDirectory();
+      await writeAuditLog({
+        actorUid: actor.uid,
+        actorName: actor.fullName,
+        actorEmail: actor.email,
+        action: 'org_directory.backfill_run',
+        resourceType: 'org_directory',
+        resourceId: 'backfill',
+        details: {
+          oldValue: null,
+          newValue: result,
+        },
+      });
+      res.json({ ...result, orgDirectory: freshOrgDirectory });
+    } catch (error) {
+      console.error('Org directory backfill failed:', error);
+      res.status(500).json({ error: 'Failed to run directory backfill.' });
     }
   });
 
@@ -2455,16 +2844,22 @@ async function startServer() {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
       const jobTitle = typeof body.jobTitle === 'string' ? body.jobTitle.trim() : '';
-      const department = typeof body.department === 'string' ? body.department.trim() : 'Operations';
-      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      const teamRaw =
+        typeof body.team === 'string'
+          ? body.team
+          : typeof body.department === 'string'
+            ? body.department
+            : '';
+      const email = normalizeEmail(typeof body.email === 'string' ? body.email : '');
       const managerUid = typeof body.managerUid === 'string' ? body.managerUid.trim() : '';
+      const isTopOfOrg = body.isTopOfOrg === true || managerUid === '';
       const country = typeof body.country === 'string' && body.country.trim() ? body.country.trim() : 'Global';
       const location = typeof body.location === 'string' && body.location.trim() ? body.location.trim() : '1CloudHub';
       const role = typeof body.role === 'string' && body.role.trim() ? body.role.trim() : 'delivery';
       const verified = Boolean(body.verified);
 
-      if (!fullName || !email) {
-        res.status(400).json({ error: 'fullName and email are required.' });
+      if (!fullName || !email || !isValidEmailAddress(email)) {
+        res.status(400).json({ error: 'Valid fullName and work email are required.' });
         return;
       }
 
@@ -2476,6 +2871,27 @@ async function startServer() {
         return;
       }
 
+      const existing = await db.select().from(orgDirectory);
+      if (existing.some((r) => normalizeEmail(r.email) === email)) {
+        res.status(409).json({
+          error: `A directory entry with email "${email}" already exists.`,
+        });
+        return;
+      }
+
+      const assignment = validateTeamAndManagerAssignment({
+        actorRole: dbUser.role,
+        targetEmail: email,
+        team: teamRaw,
+        managerUid: isTopOfOrg ? '' : managerUid,
+        isTopOfOrg,
+        orgPeople: existing,
+      });
+      if (!assignment.ok) {
+        res.status(assignment.status).json({ error: assignment.error, code: assignment.code });
+        return;
+      }
+
       const slug = fullName
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
@@ -2483,18 +2899,20 @@ async function startServer() {
       const uid =
         typeof body.uid === 'string' && body.uid.trim() ? body.uid.trim() : `org-${slug}`;
 
-      const existing = await db.select().from(orgDirectory);
       const candidate = {
         uid,
         fullName,
         jobTitle,
-        department,
+        department: assignment.normalizedTeam,
         email,
         verified,
-        managerUid,
+        managerUid: assignment.normalizedManagerUid,
         country,
         location,
         role,
+        status: 'active',
+        userUid: '',
+        createdByInvite: false,
         photoUrl: null,
       };
 
@@ -2512,11 +2930,14 @@ async function startServer() {
               country: r.country,
               location: r.location,
               role: r.role,
+              status: r.status,
+              userUid: r.userUid,
+              createdByInvite: r.createdByInvite,
               photoUrl: r.photoUrl,
             })),
             candidate,
           ],
-          { throwOnViolation: true },
+          { throwOnViolation: true, excludeDeactivated: true },
         );
       } catch (validationErr) {
         res.status(400).json({
@@ -2536,9 +2957,18 @@ async function startServer() {
         action: 'org_directory_added',
         resourceType: 'org_directory',
         resourceId: created.uid,
-        details: { fullName: created.fullName, department: created.department, managerUid: created.managerUid },
+        details: {
+          oldValue: null,
+          newValue: {
+            fullName: created.fullName,
+            department: created.department,
+            managerUid: created.managerUid,
+            managerName: assignment.manager?.fullName ?? null,
+          },
+        },
       });
-      res.status(201).json({ person: created });
+      const freshOrgDirectory = await loadVisibleOrgDirectory();
+      res.status(201).json({ person: created, orgDirectory: freshOrgDirectory });
     } catch (error) {
       console.error('Add org directory person failed:', error);
       res.status(500).json({ error: 'Failed to add person to organization directory.' });
@@ -10752,7 +11182,7 @@ async function startServer() {
     }
   });
 
-  // Invite a single user (Admin only)
+  // Invite a single user (Admin only) — atomically creates user + org_directory entry
   app.post('/api/app/admin/users/invite', requireAuth, async (req: AuthRequest, res) => {
     try {
       const actor = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
@@ -10761,25 +11191,42 @@ async function startServer() {
         return;
       }
 
-      const email = String(req.body?.email || '').trim().toLowerCase();
+      const email = normalizeEmail(req.body?.email);
       const role = String(req.body?.role || '').trim().toLowerCase();
       const fullName = String(req.body?.fullName || '').trim();
-      const department = String(req.body?.department || '').trim() || 'Operations';
+      const jobTitle = String(req.body?.jobTitle || '').trim();
+      const team = normalizeTeamName(req.body?.team ?? req.body?.department ?? '');
+      const managerUid = typeof req.body?.managerUid === 'string' ? req.body.managerUid.trim() : '';
+      const isTopOfOrg = req.body?.isTopOfOrg === true;
       const country = String(req.body?.country || '').trim() || 'Singapore';
 
+      if (!fullName) {
+        res.status(400).json({ error: 'Full name is required.' });
+        return;
+      }
       if (!email || !isValidEmailAddress(email)) {
-        res.status(400).json({ error: 'Please enter a valid email address.' });
+        res.status(400).json({ error: 'Please enter a valid work email address.' });
+        return;
+      }
+      if (!jobTitle) {
+        res.status(400).json({ error: 'Job title is required.' });
         return;
       }
       if (!isValidRole(role)) {
         res.status(400).json({ error: 'Invalid role. Must be one of: admin, sales, presales, delivery.' });
         return;
       }
+      if (isExcludedServiceAccount({ fullName, jobTitle })) {
+        res.status(400).json({
+          error: 'Service or PAM accounts cannot be invited as people in the organization directory.',
+        });
+        return;
+      }
 
       const existing = await db
         .select()
         .from(users)
-        .where(sql`lower(${users.email}) = ${email}`)
+        .where(sql`lower(trim(${users.email})) = ${email}`)
         .limit(1);
 
       if (existing.length > 0) {
@@ -10795,28 +11242,39 @@ async function startServer() {
         return;
       }
 
-      const now = new Date();
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid: `invite-${crypto.randomBytes(8).toString('hex')}`,
+      const allOrgRows = await db.select().from(orgDirectory);
+      const existingOrgByEmail = allOrgRows.find((p) => normalizeEmail(p.email) === email) ?? null;
+
+      const assignment = validateTeamAndManagerAssignment({
+        actorRole: actor.role,
+        targetUid: existingOrgByEmail?.uid,
+        targetEmail: email,
+        team,
+        managerUid: isTopOfOrg ? '' : managerUid,
+        isTopOfOrg,
+        orgPeople: allOrgRows,
+      });
+
+      if (!assignment.ok) {
+        res.status(assignment.status).json({ error: assignment.error, code: assignment.code });
+        return;
+      }
+
+      const { user: created, orgPerson, linkedExistingDirectoryEntry } =
+        await createInvitedUserWithDirectory({
           email,
-          fullName: fullName || deriveDisplayNameFromEmail(email),
+          fullName,
+          jobTitle,
           role,
-          department,
+          team: assignment.normalizedTeam,
+          managerUid: assignment.normalizedManagerUid,
           country,
-          jobTitle: `${getRoleLabel(role)} Member`,
-          managerUid: '',
-          location: country === 'Global' ? 'Global' : `${country} Office`,
-          status: 'invited',
-          invitedByUid: actor.uid,
-          invitedByName: actor.fullName,
-          invitedAt: now,
-          joinedAt: null,
-          lastLoginAt: null,
-          onboardingCompletedAt: null,
-        })
-        .returning();
+          actor: { uid: actor.uid, fullName: actor.fullName, email: actor.email },
+        });
+
+      const oldManagerName = existingOrgByEmail?.managerUid
+        ? allOrgRows.find((p) => p.uid === existingOrgByEmail.managerUid)?.fullName ?? null
+        : null;
 
       await writeAuditLog({
         actorUid: actor.uid,
@@ -10825,17 +11283,50 @@ async function startServer() {
         action: 'user.invited',
         resourceType: 'user',
         resourceId: String(created.id),
-        details: { email: created.email, role: created.role, department: created.department },
+        details: {
+          email: created.email,
+          linkedExistingDirectoryEntry,
+          oldValue: existingOrgByEmail
+            ? {
+                department: existingOrgByEmail.department,
+                managerUid: existingOrgByEmail.managerUid,
+                managerName: oldManagerName,
+                status: existingOrgByEmail.status,
+              }
+            : null,
+          newValue: {
+            fullName: created.fullName,
+            jobTitle: created.jobTitle,
+            role: created.role,
+            department: created.department,
+            managerUid: assignment.normalizedManagerUid,
+            managerName: assignment.manager?.fullName ?? null,
+            orgDirectoryUid: orgPerson.uid,
+            status: 'invited',
+          },
+        },
       });
 
-      res.status(201).json({ user: created });
+      const freshOrgDirectory = await loadVisibleOrgDirectory();
+      const confirmationMessage = formatInviteConfirmationMessage({
+        fullName: created.fullName,
+        team: assignment.normalizedTeam,
+        managerName: assignment.manager?.fullName ?? null,
+      });
+
+      res.status(201).json({
+        user: created,
+        orgPerson,
+        orgDirectory: freshOrgDirectory,
+        confirmationMessage,
+      });
     } catch (error) {
       console.error('Invite user failed:', error);
       res.status(500).json({ error: 'Failed to invite user.' });
     }
   });
 
-  // Bulk invite users via pasted email list or CSV (Admin only)
+  // Bulk invite users via pasted email list or CSV (Admin only) — supports team & manager email per row
   app.post('/api/app/admin/users/bulk-invite', requireAuth, async (req: AuthRequest, res) => {
     try {
       const actor = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name);
@@ -10845,7 +11336,10 @@ async function startServer() {
       }
 
       const role = String(req.body?.role || '').trim().toLowerCase();
-      const defaultDepartment = String(req.body?.department || '').trim() || 'Operations';
+      const defaultTeam = normalizeTeamName(req.body?.team ?? req.body?.department ?? '');
+      const defaultManagerUid =
+        typeof req.body?.defaultManagerUid === 'string' ? req.body.defaultManagerUid.trim() : '';
+      const defaultTopOfOrg = req.body?.defaultTopOfOrg === true;
       const defaultCountry = String(req.body?.country || '').trim() || 'Singapore';
       const rawInput = typeof req.body?.rawInput === 'string' ? req.body.rawInput : '';
 
@@ -10854,65 +11348,124 @@ async function startServer() {
         return;
       }
 
-      const parsed = parseBulkInviteInput(rawInput);
-      if (parsed.entries.length === 0) {
+      const allOrgRows = await db.select().from(orgDirectory);
+      const defaultManager = defaultManagerUid
+        ? allOrgRows.find((p) => p.uid === defaultManagerUid)
+        : undefined;
+
+      const parsed = parseBulkInviteRows(rawInput, {
+        defaultTeam,
+        defaultManagerEmail: defaultManager?.email || '',
+        defaultTopOfOrg,
+      });
+
+      if (parsed.rows.length === 0 && parsed.errors.length === 0) {
         res.status(400).json({
-          error:
-            parsed.invalid.length > 0
-              ? 'No valid email addresses found. Check the format and try again.'
-              : 'Please paste at least one email address or upload a CSV file.',
-          invalid: parsed.invalid,
+          error: 'Please paste at least one row or upload a CSV file.',
+          invalid: [],
+          rowErrors: [],
         });
         return;
       }
 
-      if (parsed.entries.length > 200) {
+      if (parsed.rows.length > 200) {
         res.status(400).json({ error: 'Bulk invite supports up to 200 users per batch.' });
         return;
       }
 
       const existingRows = await db.select({ email: users.email, status: users.status }).from(users);
       const existingByEmail = new Map(
-        existingRows.map((r) => [r.email.trim().toLowerCase(), normalizeUserStatus(r.status)]),
+        existingRows.map((r) => [normalizeEmail(r.email), normalizeUserStatus(r.status)]),
       );
 
+      const orgByEmail = new Map(allOrgRows.map((p) => [normalizeEmail(p.email), p]));
       const invited: Array<typeof users.$inferSelect> = [];
-      const skipped: Array<{ email: string; reason: string }> = [];
-      const now = new Date();
+      const skipped: Array<{ rowNumber: number; email: string; reason: string }> = [];
+      const rowErrors = [...parsed.errors];
 
-      for (const entry of parsed.entries) {
-        const existingStatus = existingByEmail.get(entry.email);
+      for (const row of parsed.rows) {
+        const existingStatus = existingByEmail.get(row.email);
         if (existingStatus) {
           skipped.push({
-            email: entry.email,
+            rowNumber: row.rowNumber,
+            email: row.email,
             reason: `Already exists (${existingStatus})`,
           });
           continue;
         }
-        const dept = entry.department || defaultDepartment;
-        const [created] = await db
-          .insert(users)
-          .values({
-            uid: `invite-${crypto.randomBytes(8).toString('hex')}`,
-            email: entry.email,
-            fullName: entry.fullName || deriveDisplayNameFromEmail(entry.email),
+
+        const resolvedFullName = row.fullName || deriveDisplayNameFromEmail(row.email);
+        const resolvedJobTitle = row.jobTitle || `${getRoleLabel(role)} Member`;
+
+        if (isExcludedServiceAccount({ fullName: resolvedFullName, jobTitle: resolvedJobTitle })) {
+          rowErrors.push({
+            rowNumber: row.rowNumber,
+            email: row.email,
+            raw: row.email,
+            error: 'Service/PAM accounts cannot be invited as people.',
+          });
+          continue;
+        }
+
+        let managerUidForRow = '';
+        if (!row.isTopOfOrg) {
+          const matchedManager = orgByEmail.get(normalizeEmail(row.managerEmail));
+          if (!matchedManager) {
+            rowErrors.push({
+              rowNumber: row.rowNumber,
+              email: row.email,
+              raw: row.email,
+              error: `Reporting manager "${row.managerEmail}" was not found in the directory.`,
+            });
+            continue;
+          }
+          managerUidForRow = matchedManager.uid;
+        }
+
+        const existingOrgByEmail = orgByEmail.get(row.email) ?? null;
+        const validation = validateTeamAndManagerAssignment({
+          actorRole: actor.role,
+          targetUid: existingOrgByEmail?.uid,
+          targetEmail: row.email,
+          team: row.team,
+          managerUid: managerUidForRow,
+          isTopOfOrg: row.isTopOfOrg,
+          orgPeople: allOrgRows,
+        });
+
+        if (!validation.ok) {
+          rowErrors.push({
+            rowNumber: row.rowNumber,
+            email: row.email,
+            raw: row.email,
+            error: validation.error,
+          });
+          continue;
+        }
+
+        try {
+          const { user: created, orgPerson } = await createInvitedUserWithDirectory({
+            email: row.email,
+            fullName: resolvedFullName,
+            jobTitle: resolvedJobTitle,
             role,
-            department: dept,
+            team: validation.normalizedTeam,
+            managerUid: validation.normalizedManagerUid,
             country: defaultCountry,
-            jobTitle: `${getRoleLabel(role)} Member`,
-            managerUid: '',
-            location: defaultCountry === 'Global' ? 'Global' : `${defaultCountry} Office`,
-            status: 'invited',
-            invitedByUid: actor.uid,
-            invitedByName: actor.fullName,
-            invitedAt: now,
-            joinedAt: null,
-            lastLoginAt: null,
-            onboardingCompletedAt: null,
-          })
-          .returning();
-        invited.push(created);
-        existingByEmail.set(entry.email, 'invited');
+            actor: { uid: actor.uid, fullName: actor.fullName, email: actor.email },
+          });
+          invited.push(created);
+          existingByEmail.set(row.email, 'invited');
+          orgByEmail.set(row.email, orgPerson);
+          allOrgRows.push(orgPerson);
+        } catch (rowErr) {
+          rowErrors.push({
+            rowNumber: row.rowNumber,
+            email: row.email,
+            raw: row.email,
+            error: rowErr instanceof Error ? rowErr.message : 'Failed to invite row.',
+          });
+        }
       }
 
       await writeAuditLog({
@@ -10923,19 +11476,25 @@ async function startServer() {
         resourceType: 'user',
         resourceId: 'bulk',
         details: {
-          role,
-          department: defaultDepartment,
-          invitedCount: invited.length,
-          skippedCount: skipped.length,
-          invalidCount: parsed.invalid.length,
+          oldValue: null,
+          newValue: {
+            role,
+            defaultTeam,
+            invitedCount: invited.length,
+            skippedCount: skipped.length,
+            errorCount: rowErrors.length,
+          },
         },
       });
 
+      const freshOrgDirectory = await loadVisibleOrgDirectory();
       res.status(201).json({
         invited,
         skipped,
-        invalid: parsed.invalid,
+        invalid: rowErrors.map((e) => `Row ${e.rowNumber}: ${e.error}`),
+        rowErrors,
         duplicateInBatch: parsed.duplicateCount,
+        orgDirectory: freshOrgDirectory,
       });
     } catch (error) {
       console.error('Bulk invite failed:', error);
@@ -11021,6 +11580,93 @@ async function startServer() {
         }
       }
 
+      const allOrgRows = await db.select().from(orgDirectory);
+      const matchedOrg =
+        allOrgRows.find((r) => r.userUid && r.userUid === existing.uid) ||
+        allOrgRows.find((r) => normalizeEmail(r.email) === normalizeEmail(existing.email)) ||
+        null;
+
+      const isDeactivating =
+        resolvedStatus === 'deactivated' && currentStatus !== 'deactivated';
+
+      let reassignment: {
+        directReports: Array<{ uid: string; fullName: string }>;
+        newManager: { uid: string; fullName: string } | null;
+      } = { directReports: [], newManager: null };
+
+      if (isDeactivating && matchedOrg) {
+        const check = validateDeactivationReassignment({
+          actorRole: actor.role,
+          targetUid: matchedOrg.uid,
+          reassignReportsToUid:
+            typeof req.body?.reassignReportsToUid === 'string'
+              ? req.body.reassignReportsToUid
+              : undefined,
+          orgPeople: allOrgRows,
+        });
+        if (!check.ok) {
+          res.status(check.status).json({
+            error: check.error,
+            code: check.code,
+            directReports: check.directReports,
+          });
+          return;
+        }
+        reassignment = {
+          directReports: check.directReports.map((r) => ({ uid: r.uid, fullName: r.fullName })),
+          newManager: check.newManager
+            ? { uid: check.newManager.uid, fullName: check.newManager.fullName }
+            : null,
+        };
+      }
+
+      const teamProvided = req.body.team !== undefined || req.body.department !== undefined;
+      const managerProvided =
+        req.body.managerUid !== undefined || req.body.isTopOfOrg !== undefined;
+
+      let nextDepartment = existing.department;
+      let nextManagerUid = existing.managerUid;
+      let nextManagerName: string | null =
+        allOrgRows.find((p) => p.uid === existing.managerUid)?.fullName ?? null;
+
+      if (teamProvided || managerProvided) {
+        const candidateTeam =
+          typeof req.body.team === 'string'
+            ? req.body.team
+            : typeof req.body.department === 'string'
+              ? req.body.department
+              : existing.department;
+        const candidateManagerUid =
+          req.body.isTopOfOrg === true
+            ? ''
+            : typeof req.body.managerUid === 'string'
+              ? req.body.managerUid
+              : matchedOrg?.managerUid ?? existing.managerUid;
+        const isTopOfOrg =
+          req.body.isTopOfOrg === true || (managerProvided && candidateManagerUid.trim() === '');
+
+        // When only changing department on pending approval without explicit manager, allow existing/unassigned manager
+        const validation = validateTeamAndManagerAssignment({
+          actorRole: actor.role,
+          targetUid: matchedOrg?.uid ?? existing.uid,
+          targetEmail: existing.email,
+          team: candidateTeam,
+          managerUid: candidateManagerUid,
+          isTopOfOrg: isTopOfOrg || (!managerProvided && !candidateManagerUid),
+          orgPeople: allOrgRows,
+          allowUnassigned: isApprovingPending && !managerProvided,
+        });
+
+        if (!validation.ok) {
+          res.status(validation.status).json({ error: validation.error, code: validation.code });
+          return;
+        }
+
+        nextDepartment = validation.normalizedTeam;
+        nextManagerUid = validation.normalizedManagerUid;
+        nextManagerName = validation.manager?.fullName ?? null;
+      }
+
       const nextPermissions =
         req.body.permissions && typeof req.body.permissions === 'object'
           ? {
@@ -11032,36 +11678,96 @@ async function startServer() {
             }
           : existing.permissions;
 
-      const nextDepartment =
-        typeof req.body.department === 'string' && req.body.department.trim()
-          ? req.body.department.trim()
-          : existing.department;
       const nextFullName =
         typeof req.body.fullName === 'string' && req.body.fullName.trim()
           ? req.body.fullName.trim()
           : existing.fullName;
+      const nextJobTitle =
+        typeof req.body.jobTitle === 'string' && req.body.jobTitle.trim()
+          ? req.body.jobTitle.trim()
+          : isApprovingPending && existing.jobTitle === 'Pending Approval'
+            ? `${getRoleLabel(resolvedRole)} Member`
+            : existing.jobTitle;
+      const nextCountry =
+        typeof req.body.country === 'string' && req.body.country.trim()
+          ? req.body.country.trim()
+          : existing.country;
 
-      const [updated] = await db
-        .update(users)
-        .set({
-          fullName: nextFullName,
-          role: resolvedRole,
-          department: nextDepartment,
-          country:
-            typeof req.body.country === 'string' && req.body.country.trim()
-              ? req.body.country.trim()
-              : existing.country,
-          permissions: nextPermissions,
-          status: resolvedStatus,
-          joinedAt:
-            isApprovingPending && !existing.joinedAt ? new Date() : existing.joinedAt,
-          jobTitle:
-            isApprovingPending && existing.jobTitle === 'Pending Approval'
-              ? `${getRoleLabel(resolvedRole)} Member`
-              : existing.jobTitle,
-        })
-        .where(eq(users.id, targetId))
-        .returning();
+      const oldManagerName =
+        allOrgRows.find((p) => p.uid === (matchedOrg?.managerUid || existing.managerUid))
+          ?.fullName ?? null;
+      const now = new Date();
+
+      const { updated, updatedOrg } = await db.transaction(async (tx) => {
+        // Reassign direct reports atomically before deactivating manager
+        if (isDeactivating && reassignment.directReports.length > 0 && reassignment.newManager) {
+          for (const report of reassignment.directReports) {
+            await tx
+              .update(orgDirectory)
+              .set({ managerUid: reassignment.newManager.uid, updatedAt: now })
+              .where(eq(orgDirectory.uid, report.uid));
+
+            const reportRow = allOrgRows.find((r) => r.uid === report.uid);
+            if (reportRow) {
+              await tx
+                .update(users)
+                .set({ managerUid: reassignment.newManager.uid })
+                .where(
+                  reportRow.userUid
+                    ? or(
+                        eq(users.uid, reportRow.userUid),
+                        sql`lower(trim(${users.email})) = ${normalizeEmail(reportRow.email)}`,
+                      )
+                    : sql`lower(trim(${users.email})) = ${normalizeEmail(reportRow.email)}`,
+                );
+            }
+          }
+        }
+
+        const [savedUser] = await tx
+          .update(users)
+          .set({
+            fullName: nextFullName,
+            role: resolvedRole,
+            department: nextDepartment,
+            managerUid: nextManagerUid,
+            country: nextCountry,
+            permissions: nextPermissions,
+            status: resolvedStatus,
+            joinedAt: isApprovingPending && !existing.joinedAt ? now : existing.joinedAt,
+            jobTitle: nextJobTitle,
+          })
+          .where(eq(users.id, targetId))
+          .returning();
+
+        let savedOrg: typeof orgDirectory.$inferSelect | null = null;
+        if (matchedOrg) {
+          const nextOrgStatus =
+            resolvedStatus === 'deactivated'
+              ? 'deactivated'
+              : resolvedStatus === 'invited'
+                ? 'invited'
+                : 'active';
+          const [orgRow] = await tx
+            .update(orgDirectory)
+            .set({
+              fullName: nextFullName,
+              jobTitle: nextJobTitle,
+              department: nextDepartment,
+              managerUid: nextManagerUid,
+              country: nextCountry,
+              role: resolvedRole,
+              status: nextOrgStatus,
+              userUid: savedUser.uid,
+              updatedAt: now,
+            })
+            .where(eq(orgDirectory.id, matchedOrg.id))
+            .returning();
+          savedOrg = orgRow;
+        }
+
+        return { updated: savedUser, updatedOrg: savedOrg };
+      });
 
       if (isApprovingPending) {
         await db.insert(notifications).values({
@@ -11080,11 +11786,13 @@ async function startServer() {
 
       const auditAction = isApprovingPending
         ? 'user.approved'
-        : resolvedStatus === 'deactivated' && currentStatus !== 'deactivated'
+        : isDeactivating
           ? 'user.deactivated'
           : resolvedStatus === 'active' && currentStatus === 'deactivated'
             ? 'user.reactivated'
-            : 'user.role_updated';
+            : teamProvided || managerProvided
+              ? 'user.org_assignment_updated'
+              : 'user.role_updated';
 
       await writeAuditLog({
         actorUid: actor.uid,
@@ -11095,13 +11803,41 @@ async function startServer() {
         resourceId: String(targetId),
         details: {
           email: updated.email,
-          role: updated.role,
-          department: updated.department,
-          status: updated.status,
+          oldValue: {
+            fullName: existing.fullName,
+            jobTitle: existing.jobTitle,
+            role: existing.role,
+            department: existing.department,
+            managerUid: matchedOrg?.managerUid ?? existing.managerUid,
+            managerName: oldManagerName,
+            status: existing.status,
+          },
+          newValue: {
+            fullName: updated.fullName,
+            jobTitle: updated.jobTitle,
+            role: updated.role,
+            department: updated.department,
+            managerUid: updated.managerUid,
+            managerName: nextManagerName,
+            status: updated.status,
+            reassignedDirectReports: reassignment.directReports.map((r) => r.uid),
+            reassignedToManagerUid: reassignment.newManager?.uid ?? null,
+          },
         },
       });
 
-      res.json({ user: updated, approved: isApprovingPending });
+      const [freshOrgDirectory, freshUsers] = await Promise.all([
+        loadVisibleOrgDirectory(),
+        db.select().from(users).orderBy(users.fullName),
+      ]);
+
+      res.json({
+        user: updated,
+        orgPerson: updatedOrg,
+        orgDirectory: freshOrgDirectory,
+        users: freshUsers.filter((u) => u.uid !== 'demo-test-admin' || actor.uid === 'demo-test-admin'),
+        approved: isApprovingPending,
+      });
     } catch (error) {
       console.error('Update user failed:', error);
       res.status(500).json({ error: 'Failed to update user.' });
@@ -11109,6 +11845,7 @@ async function startServer() {
   });
 
   // Remove user or revoke invitation (Admin only)
+  // If an invite is cancelled, removes the org_directory entry ONLY if it was created by the invite
   app.delete('/api/app/admin/users/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const targetId = Number(req.params.id);
@@ -11133,7 +11870,8 @@ async function startServer() {
         return;
       }
 
-      if (existing.role === 'admin' && normalizeUserStatus(existing.status) === 'active') {
+      const existingStatus = normalizeUserStatus(existing.status);
+      if (existing.role === 'admin' && existingStatus === 'active') {
         const activeAdmins = await db
           .select({ id: users.id })
           .from(users)
@@ -11146,24 +11884,98 @@ async function startServer() {
         }
       }
 
-      await db.delete(users).where(eq(users.id, targetId));
+      let orgDirectoryAction: 'deleted' | 'restored_preexisting' | 'deactivated' | 'none' = 'none';
+
+      const allOrgRowsBeforeDelete = await db.select().from(orgDirectory);
+      const matchedOrgPre =
+        allOrgRowsBeforeDelete.find((r) => r.userUid && r.userUid === existing.uid) ||
+        allOrgRowsBeforeDelete.find((r) => normalizeEmail(r.email) === normalizeEmail(existing.email)) ||
+        null;
+
+      if (
+        matchedOrgPre &&
+        existingStatus !== 'invited' &&
+        existingStatus !== 'pending' &&
+        normalizeDirectoryStatus(matchedOrgPre.status) !== 'deactivated'
+      ) {
+        const check = validateDeactivationReassignment({
+          actorRole: actor.role,
+          targetUid: matchedOrgPre.uid,
+          reassignReportsToUid:
+            typeof req.body?.reassignReportsToUid === 'string'
+              ? req.body.reassignReportsToUid
+              : undefined,
+          orgPeople: allOrgRowsBeforeDelete,
+        });
+        if (!check.ok) {
+          res.status(check.status).json({
+            error: check.error,
+            code: check.code,
+            directReports: check.directReports,
+          });
+          return;
+        }
+      }
+
+      await db.transaction(async (tx) => {
+        await tx.delete(users).where(eq(users.id, targetId));
+
+        const matchedOrg = await findOrgDirectoryPersonByEmailOrUserUid(tx, {
+          email: existing.email,
+          userUid: existing.uid,
+        });
+
+        if (matchedOrg) {
+          if ((existingStatus === 'invited' || existingStatus === 'pending') && matchedOrg.createdByInvite) {
+            await tx.delete(orgDirectory).where(eq(orgDirectory.id, matchedOrg.id));
+            orgDirectoryAction = 'deleted';
+          } else if (existingStatus === 'invited') {
+            await tx
+              .update(orgDirectory)
+              .set({
+                status: 'active',
+                userUid: '',
+                updatedAt: new Date(),
+              })
+              .where(eq(orgDirectory.id, matchedOrg.id));
+            orgDirectoryAction = 'restored_preexisting';
+          } else {
+            await tx
+              .update(orgDirectory)
+              .set({
+                status: 'deactivated',
+                userUid: '',
+                updatedAt: new Date(),
+              })
+              .where(eq(orgDirectory.id, matchedOrg.id));
+            orgDirectoryAction = 'deactivated';
+          }
+        }
+      });
 
       await writeAuditLog({
         actorUid: actor.uid,
         actorName: actor.fullName,
         actorEmail: actor.email,
-        action: 'user.removed',
+        action: existingStatus === 'invited' ? 'user.invite_cancelled' : 'user.removed',
         resourceType: 'user',
         resourceId: String(targetId),
         details: {
           email: existing.email,
-          fullName: existing.fullName,
-          previousStatus: existing.status,
-          previousRole: existing.role,
+          orgDirectoryAction,
+          oldValue: {
+            fullName: existing.fullName,
+            status: existing.status,
+            role: existing.role,
+            department: existing.department,
+            managerUid: existing.managerUid,
+          },
+          newValue: null,
         },
       });
 
-      res.json({ deleted: true, id: targetId });
+      const freshOrgDirectory = await loadVisibleOrgDirectory();
+      res.json({ deleted: true, id: targetId, orgDirectory: freshOrgDirectory });
     } catch (error) {
       console.error('Remove user failed:', error);
       res.status(500).json({ error: 'Failed to remove user.' });

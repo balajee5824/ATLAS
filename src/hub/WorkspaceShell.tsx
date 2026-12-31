@@ -2104,7 +2104,19 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                 <DirectoryHub
                   orgPeople={orgDirectory}
                   documents={documents}
+                  currentUser={hubUser}
+                  isAdmin={hasPermission(hubUser.role, 'manage_users')}
+                  previewMode={previewMode && !sessionActive}
                   onOpenDocument={handleOpenDocument}
+                  onOrgDirectoryChange={(nextOrg, nextUsers) => {
+                    setOrgDirectory(nextOrg);
+                    if (nextUsers) setUsers(nextUsers);
+                  }}
+                  onUserInvited={(newUser) => {
+                    setUsers((prev) => [newUser, ...prev.filter((u) => u.id !== newUser.id)]);
+                  }}
+                  onShowToast={showToast}
+                  onRequireSignIn={handleOpenPersonaLogin}
                 />
               )}
 
@@ -2197,6 +2209,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   screen={screen}
                   currentUser={hubUser}
                   users={users}
+                  orgDirectory={orgDirectory}
                   categories={categories}
                   auditLogs={auditLogs}
                   rolloutMilestones={rolloutMilestones}
@@ -2205,6 +2218,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   onNavigate={handleNavigate}
                   onAdminUpdated={(patch) => {
                     if (patch.users) setUsers(patch.users);
+                    if (patch.orgDirectory) setOrgDirectory(patch.orgDirectory);
                     if (patch.categories) setCategories(patch.categories);
                     if (patch.settings) setSettings(patch.settings);
                     if (patch.rolloutMilestones) setRolloutMilestones(patch.rolloutMilestones);

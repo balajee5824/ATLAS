@@ -252,7 +252,7 @@ Core workflows — including validation, database persistence, streaming, and er
 
 ### Runtime Architecture
 
-- **Process Model**: Single Node.js HTTP server (`tsx server.ts`) bound to `0.0.0.0:${PORT}` (`process.env.PORT`, defaulting to `3000`).
+- **Process Model**: Single Node.js HTTP server (`tsx server.ts`) bound to `0.0.0.0:${APP_PORT}` (`process.env.APP_PORT`, defaulting to `3000`; avoids colliding with reverse-proxy `PORT=8080`).
 - **HTTP Server Timeouts (`server.ts:11351-11354`)**: Tuned for Google Cloud Run / reverse proxies: `keepAliveTimeout = 65_000ms`, `headersTimeout = 66_000ms`, `requestTimeout = 180_000ms` (accommodating multipart uploads and streaming AI responses).
 - **Graceful Shutdown (`server.ts:11357-11367`)**: Handles `SIGTERM` and `SIGINT` by closing the HTTP server with a 5-second forced-exit safeguard.
 - **Background Jobs & Timers**:
@@ -270,7 +270,7 @@ Core workflows — including validation, database persistence, streaming, and er
 | **Type-Check** | `npm run lint` (`tsc --noEmit`) | Verifies TypeScript across frontend & server |
 | **Unit Tests** | `npm test` | Runs 113 `node:test` cases via `tsx --test` |
 | **Production Build** | `npm run build` (`vite build`) | Bundles React SPA into `dist/` and copies unbundled `src/assets` via custom Vite plugin |
-| **Production Start** | `NODE_ENV=production npm run start` | Runs `tsx server.ts` serving API + static `dist/` SPA on `PORT` (default `3000`) |
+| **Production Start** | `NODE_ENV=production npm run start` | Runs `tsx server.ts` serving API + static `dist/` SPA on `APP_PORT` (default `3000`) |
 
 ### Infrastructure Dependencies & Constraints
 

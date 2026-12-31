@@ -15,6 +15,9 @@ export interface OrgPersonRecord {
   country: string;
   location: string;
   role: string;
+  status?: 'active' | 'invited' | 'deactivated' | string;
+  userUid?: string;
+  createdByInvite?: boolean;
   /**
    * TODO: Pull real leadership & employee photos via Microsoft Graph `/users/{id}/photo`
    * once Graph API credentials are configured. Until then, render initials-based avatars.
@@ -69,15 +72,18 @@ export function isExcludedServiceAccount(entry: {
  */
 export function validateOrgDirectoryEntries<T extends OrgPersonRecord>(
   rawEntries: T[],
-  options: { throwOnViolation?: boolean } = {},
+  options: { throwOnViolation?: boolean; excludeDeactivated?: boolean } = {},
 ): T[] {
-  const { throwOnViolation = true } = options;
+  const { throwOnViolation = true, excludeDeactivated = true } = options;
   const filtered: T[] = [];
   const seenUids = new Set<string>();
   const seenNameManagerPairs = new Set<string>();
   const seenNames = new Set<string>();
 
   for (const entry of rawEntries) {
+    if (excludeDeactivated && String(entry.status || 'active').trim().toLowerCase() === 'deactivated') {
+      continue;
+    }
     if (isExcludedServiceAccount(entry)) {
       continue;
     }

@@ -473,7 +473,7 @@ Legacy role strings (`country_head`, `reviewer`, `editor`, `approver`) are norma
    NODE_ENV=production npm run start
    ```
 
-   *(Server listens on `PORT` from `.env`, defaulting to `3000` on `0.0.0.0`.)*
+   *(Server listens on `APP_PORT` from `.env`, defaulting to `3000` on `0.0.0.0`.)*
 
 ### Environment Variables Reference
 
@@ -481,7 +481,7 @@ Every variable in `.env.example` is verified as referenced in code. **Never comm
 
 | Category | Variable Name(s) | Read By |
 | --- | --- | --- |
-| **Core Runtime & AI** | `NODE_ENV`, `PORT`, `APP_URL`, `GEMINI_API_KEY`, `DISABLE_HMR` | `server.ts`, `vite.config.ts`, `src/lib/gemini.ts`, `src/lib/microsoftOAuth.ts`, `src/lib/realtimeSyncEngine.ts` |
+| **Core Runtime & AI** | `NODE_ENV`, `APP_PORT`, `APP_URL`, `GEMINI_API_KEY`, `DISABLE_HMR` | `server.ts`, `vite.config.ts`, `src/lib/gemini.ts`, `src/lib/microsoftOAuth.ts`, `src/lib/realtimeSyncEngine.ts` |
 | **PostgreSQL (Runtime)** | `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` | `src/db/index.ts` |
 | **PostgreSQL (Migrations)** | `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`, `SQL_SSL` | `src/db/drizzle.config.ts` |
 | **Sessions & Access Controls** | `SESSION_SECRET`, `DISABLE_DEMO_ADMIN_LOGIN`, `ENABLE_PUBLIC_PREVIEW_SNAPSHOT`, `DEMO_ADMIN_PASSWORD`, `DEMO_PERSONA_PASSWORD` | `server.ts`, `src/lib/personaAuth.ts`, `src/lib/realtimeSyncEngine.ts` |
@@ -500,9 +500,9 @@ Verified directly against `package.json`:
 
 | Command | Script | Purpose |
 | --- | --- | --- |
-| `npm run dev` | `tsx server.ts` | Full-stack dev server (Express + Vite middlewares on `PORT`, default `3000`) |
+| `npm run dev` | `tsx server.ts` | Full-stack dev server (Express + Vite middlewares on `APP_PORT`, default `3000`) |
 | `npm run build` | `vite build` | Production SPA bundle into `dist/` |
-| `NODE_ENV=production npm run start` | `tsx server.ts` | Production server serving API + static `dist/` on `PORT` (default `3000`) |
+| `NODE_ENV=production npm run start` | `tsx server.ts` | Production server serving API + static `dist/` on `APP_PORT` (default `3000`) |
 | `npm run preview` | `vite preview` | Preview built `dist/` static frontend only |
 | `npm run lint` | `tsc --noEmit` | TypeScript type-check across frontend and server |
 | `npm test` | `tsx --test src/utils/*.test.ts src/lib/*.test.ts src/middleware/*.test.ts` | Runs the unit test suite |

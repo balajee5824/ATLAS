@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,9 +17,9 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { hubApi } from '../api';
+import { ApiRequestError, hubApi } from '../api';
 import { isSessionExpiredError } from '../../lib/firebase';
-import type { HubUser, HubUserPermissions } from '../types';
+import type { HubOrgPerson, HubOrgTeamSummary, HubUser, HubUserPermissions } from '../types';
 import { StatusIndicator, formatDateTime, formatShortDate } from '../sourceMeta';
 import {
   CAPABILITY_LABELS,
@@ -29,17 +29,32 @@ import {
   getRoleLabel,
   isPendingRole,
   normalizeRole,
-  parseBulkInviteInput,
   type UserRole,
 } from '../../utils/rbac';
+import {
+  buildTeamOptions,
+  formatInviteConfirmationMessage,
+  getActiveDirectReports,
+  getSelfAndDescendantUids,
+  normalizeEmail,
+  parseBulkInviteRows,
+  suggestTeamLead,
+} from '../../utils/peopleOnboarding';
+import {
+  DeactivateReassignModal,
+  ReportingManagerCombobox,
+  TeamCombobox,
+} from './OrgAssignmentPickers';
 
 interface UserManagementPanelProps {
   currentUser: HubUser;
   users: HubUser[];
+  orgDirectory: HubOrgPerson[];
   departments: string[];
   isAdmin: boolean;
   previewMode: boolean;
   onUsersChange: (nextUsers: HubUser[]) => void;
+  onOrgDirectoryChange?: (nextOrgDirectory: HubOrgPerson[]) => void;
   onOpenPermissionsModal: (user: HubUser) => void;
   onShowToast?: (message: string, tone?: 'success' | 'error' | 'info') => void;
   onRequireSignIn: () => void;
@@ -67,10 +82,12 @@ function canonicalStatus(status?: string | null): 'active' | 'invited' | 'pendin
 export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
   currentUser,
   users,
+  orgDirectory,
   departments,
   isAdmin,
   previewMode,
   onUsersChange,
+  onOrgDirectoryChange,
   onOpenPermissionsModal,
   onShowToast,
   onRequireSignIn,
@@ -79,6 +96,49 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
+  // Server-backed teams list (merges org_directory teams + Admin inline custom teams)
+  const [serverTeams, setServerTeams] = useState<HubOrgTeamSummary[] | null>(null);
+
+  useEffect(() => {
+    if (previewMode) return;
+    let active = true;
+    hubApi
+      .getOrgTeams()
+      .then((res) => {
+        if (active && Array.isArray(res.teams)) {
+          setServerTeams(res.teams);
+        }
+      })
+      .catch(() => {
+        // Fallback to derived orgDirectory teams below
+      });
+    return () => {
+      active = false;
+    };
+  }, [previewMode, orgDirectory]);
+
+  const teamOptions = useMemo<HubOrgTeamSummary[]>(() => {
+    if (serverTeams && serverTeams.length > 0) return serverTeams;
+    const extraCustom = departments.map((name) => ({ name }));
+    return buildTeamOptions(orgDirectory, extraCustom);
+  }, [serverTeams, orgDirectory, departments]);
+
+  const orgPersonByEmail = useMemo(() => {
+    const map = new Map<string, HubOrgPerson>();
+    for (const p of orgDirectory) {
+      map.set(normalizeEmail(p.email), p);
+    }
+    return map;
+  }, [orgDirectory]);
+
+  const orgPersonByUid = useMemo(() => {
+    const map = new Map<string, HubOrgPerson>();
+    for (const p of orgDirectory) {
+      map.set(p.uid, p);
+    }
+    return map;
+  }, [orgDirectory]);
+
   // Pending-row quick role selection before approving
   const [pendingRoleSelection, setPendingRoleSelection] = useState<Record<number, UserRole>>({});
 
@@ -86,43 +146,52 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
+  const [inviteJobTitle, setInviteJobTitle] = useState('');
   const [inviteRole, setInviteRole] = useState<UserRole>('sales');
-  const [inviteDept, setInviteDept] = useState('Sales');
+  const [inviteTeam, setInviteTeam] = useState('');
+  const [inviteManagerUid, setInviteManagerUid] = useState('');
+  const [inviteTopOfOrg, setInviteTopOfOrg] = useState(false);
+  const [inviteSuggestedHint, setInviteSuggestedHint] = useState<string | null>(null);
   const [inviteCountry, setInviteCountry] = useState('Singapore');
 
   // Bulk Invite Modal
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState('');
   const [bulkRole, setBulkRole] = useState<UserRole>('sales');
-  const [bulkDept, setBulkDept] = useState('Sales');
+  const [bulkTeam, setBulkTeam] = useState('');
+  const [bulkManagerUid, setBulkManagerUid] = useState('');
+  const [bulkTopOfOrg, setBulkTopOfOrg] = useState(false);
   const [bulkCountry, setBulkCountry] = useState('Singapore');
   const [bulkReport, setBulkReport] = useState<{
     invitedCount: number;
-    skipped: Array<{ email: string; reason: string }>;
-    invalid: string[];
+    skipped: Array<{ rowNumber?: number; email: string; reason: string }>;
+    rowErrors: Array<{ rowNumber: number; email?: string; raw: string; error: string }>;
   } | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   // Edit User Modal
   const [editingUser, setEditingUser] = useState<HubUser | null>(null);
   const [editName, setEditName] = useState('');
+  const [editJobTitle, setEditJobTitle] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('sales');
-  const [editDept, setEditDept] = useState('');
+  const [editTeam, setEditTeam] = useState('');
+  const [editManagerUid, setEditManagerUid] = useState('');
+  const [editTopOfOrg, setEditTopOfOrg] = useState(false);
   const [editCountry, setEditCountry] = useState('');
+
+  // Deactivate with Direct Reports Reassignment Modal
+  const [reassignDeactivateState, setReassignDeactivateState] = useState<{
+    user: HubUser;
+    orgUid: string;
+    directReports: Array<{ uid: string; fullName: string; jobTitle?: string; department?: string }>;
+    error?: string | null;
+  } | null>(null);
 
   // Confirm Remove Modal
   const [removingUser, setRemovingUser] = useState<HubUser | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-
-  const deptOptions = useMemo(() => {
-    const merged = new Set<string>([...DEFAULT_DEPARTMENTS, ...departments]);
-    for (const u of users) {
-      if (u.department && u.department !== 'Unassigned') merged.add(u.department);
-    }
-    return Array.from(merged).sort();
-  }, [departments, users]);
 
   const counts = useMemo(() => {
     let active = 0;
@@ -153,7 +222,11 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
           }
         }
         if (q) {
-          const hay = `${u.fullName} ${u.email} ${u.department} ${u.country} ${u.role}`.toLowerCase();
+          const matchedOrg = orgPersonByEmail.get(normalizeEmail(u.email));
+          const mgrName = matchedOrg?.managerUid
+            ? orgPersonByUid.get(matchedOrg.managerUid)?.fullName || ''
+            : '';
+          const hay = `${u.fullName} ${u.email} ${u.jobTitle || ''} ${u.department} ${u.country} ${u.role} ${mgrName}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -171,46 +244,179 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
         if (ra !== rb) return ra - rb;
         return (a.fullName || a.email).localeCompare(b.fullName || b.email);
       });
-  }, [users, searchQuery, roleFilter, statusFilter]);
+  }, [users, searchQuery, roleFilter, statusFilter, orgPersonByEmail, orgPersonByUid]);
 
-  const bulkPreview = useMemo(() => parseBulkInviteInput(bulkText), [bulkText]);
+  const defaultBulkManagerEmail = useMemo(() => {
+    if (!bulkManagerUid) return '';
+    return orgPersonByUid.get(bulkManagerUid)?.email || '';
+  }, [bulkManagerUid, orgPersonByUid]);
+
+  const bulkPreview = useMemo(
+    () =>
+      parseBulkInviteRows(bulkText, {
+        defaultTeam: bulkTeam,
+        defaultManagerEmail: defaultBulkManagerEmail,
+        defaultTopOfOrg: bulkTopOfOrg,
+      }),
+    [bulkText, bulkTeam, defaultBulkManagerEmail, bulkTopOfOrg],
+  );
+
+  const handleCreateTeamInline = async (
+    name: string,
+  ): Promise<{ ok: boolean; error?: string; createdName?: string }> => {
+    if (previewMode) {
+      onRequireSignIn();
+      return { ok: false, error: 'Sign in required.' };
+    }
+    try {
+      const res = await hubApi.createOrgTeam({ name });
+      setServerTeams(res.teams);
+      onShowToast?.(`Added new team "${res.team.name}".`, 'success');
+      return { ok: true, createdName: res.team.name };
+    } catch (err) {
+      if (isSessionExpiredError(err)) return { ok: false, error: 'Session expired.' };
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to create team.',
+      };
+    }
+  };
+
+  const handleInviteTeamChange = (nextTeam: string) => {
+    setInviteTeam(nextTeam);
+    const suggested = suggestTeamLead(nextTeam, orgDirectory);
+    if (suggested) {
+      setInviteManagerUid(suggested.uid);
+      setInviteTopOfOrg(false);
+      setInviteSuggestedHint(
+        `Suggested team lead for ${nextTeam}: ${suggested.fullName} (you can change this).`,
+      );
+    } else {
+      setInviteSuggestedHint(null);
+    }
+  };
+
+  const handleBulkTeamChange = (nextTeam: string) => {
+    setBulkTeam(nextTeam);
+    const suggested = suggestTeamLead(nextTeam, orgDirectory);
+    if (suggested) {
+      setBulkManagerUid(suggested.uid);
+      setBulkTopOfOrg(false);
+    }
+  };
 
   const handleUpdateUser = async (
     target: HubUser,
     patch: {
       fullName?: string;
+      jobTitle?: string;
       role?: string;
+      team?: string;
       department?: string;
+      managerUid?: string;
+      isTopOfOrg?: boolean;
       country?: string;
       status?: string;
+      reassignReportsToUid?: string;
       permissions?: HubUserPermissions;
     },
     successLabel?: string,
-  ) => {
+  ): Promise<boolean> => {
     if (previewMode) {
       onRequireSignIn();
-      return;
+      return false;
     }
-    if (!target.id) return;
+    if (!target.id) return false;
     setBusy(true);
     setLocalError(null);
     try {
       const res = await hubApi.updateUser(target.id, patch);
-      onUsersChange(users.map((u) => (u.id === target.id ? res.user : u)));
+      if (res.users) {
+        onUsersChange(res.users);
+      } else {
+        onUsersChange(users.map((u) => (u.id === target.id ? res.user : u)));
+      }
+      if (res.orgDirectory && onOrgDirectoryChange) {
+        onOrgDirectoryChange(res.orgDirectory);
+      }
       const msg =
         successLabel ||
         (res.approved
           ? `Approved ${res.user.fullName} as ${getRoleLabel(res.user.role)}.`
           : `Updated ${res.user.fullName}.`);
       onShowToast?.(msg, 'success');
+      return true;
     } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        err.code === 'DIRECT_REPORTS_REASSIGNMENT_REQUIRED' &&
+        err.directReports
+      ) {
+        const matchedOrg = orgPersonByEmail.get(normalizeEmail(target.email));
+        setReassignDeactivateState({
+          user: target,
+          orgUid: matchedOrg?.uid || target.uid,
+          directReports: err.directReports,
+          error: null,
+        });
+        return false;
+      }
       if (!isSessionExpiredError(err)) {
         const msg = err instanceof Error ? err.message : 'Unable to update user.';
         setLocalError(msg);
         onShowToast?.(msg, 'error');
       }
+      return false;
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleTriggerDeactivateToggle = (target: HubUser) => {
+    const status = canonicalStatus(target.status);
+    if (status === 'deactivated') {
+      void handleUpdateUser(target, { status: 'active' }, `Reactivated ${target.fullName}.`);
+      return;
+    }
+    const matchedOrg = orgPersonByEmail.get(normalizeEmail(target.email));
+    if (matchedOrg) {
+      const reports = getActiveDirectReports(matchedOrg.uid, orgDirectory);
+      if (reports.length > 0) {
+        setReassignDeactivateState({
+          user: target,
+          orgUid: matchedOrg.uid,
+          directReports: reports.map((r) => ({
+            uid: r.uid,
+            fullName: r.fullName,
+            jobTitle: r.jobTitle,
+            department: r.department,
+          })),
+          error: null,
+        });
+        return;
+      }
+    }
+    void handleUpdateUser(
+      target,
+      { status: 'deactivated' },
+      `Deactivated ${target.fullName}. They are hidden from the Organization view while their history is kept.`,
+    );
+  };
+
+  const handleConfirmReassignAndDeactivate = async (newManagerUid: string) => {
+    if (!reassignDeactivateState) return;
+    const { user: target } = reassignDeactivateState;
+    const ok = await handleUpdateUser(
+      target,
+      { status: 'deactivated', reassignReportsToUid: newManagerUid },
+      `Reassigned direct reports and deactivated ${target.fullName}.`,
+    );
+    if (ok) {
+      setReassignDeactivateState(null);
+    } else {
+      setReassignDeactivateState((prev) =>
+        prev ? { ...prev, error: localError || 'Could not reassign direct reports.' } : null,
+      );
     }
   };
 
@@ -220,23 +426,50 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
       onRequireSignIn();
       return;
     }
+    if (!inviteName.trim() || !inviteEmail.trim() || !inviteJobTitle.trim() || !inviteTeam.trim()) {
+      setLocalError('Full name, work email, job title, and team are required.');
+      return;
+    }
+    if (!inviteTopOfOrg && !inviteManagerUid) {
+      setLocalError('Choose a reporting manager or select "No manager (top of organization)".');
+      return;
+    }
     setBusy(true);
     setLocalError(null);
     try {
       const res = await hubApi.inviteUser({
         email: inviteEmail.trim(),
-        fullName: inviteName.trim() || undefined,
+        fullName: inviteName.trim(),
+        jobTitle: inviteJobTitle.trim(),
         role: inviteRole,
-        department: inviteDept.trim() || 'Operations',
+        team: inviteTeam.trim(),
+        department: inviteTeam.trim(),
+        managerUid: inviteTopOfOrg ? '' : inviteManagerUid,
+        isTopOfOrg: inviteTopOfOrg,
         country: inviteCountry.trim() || 'Singapore',
       });
       onUsersChange([res.user, ...users]);
-      onShowToast?.(
-        `Invited ${res.user.email} as ${getRoleLabel(res.user.role)}.`,
-        'success',
-      );
+      if (res.orgDirectory && onOrgDirectoryChange) {
+        onOrgDirectoryChange(res.orgDirectory);
+      }
+      const managerName = inviteTopOfOrg
+        ? null
+        : orgPersonByUid.get(inviteManagerUid)?.fullName ?? null;
+      const toastMsg =
+        res.confirmationMessage ||
+        formatInviteConfirmationMessage({
+          fullName: res.user.fullName,
+          team: inviteTeam.trim(),
+          managerName,
+        });
+      onShowToast?.(toastMsg, 'success');
       setInviteEmail('');
       setInviteName('');
+      setInviteJobTitle('');
+      setInviteTeam('');
+      setInviteManagerUid('');
+      setInviteTopOfOrg(false);
+      setInviteSuggestedHint(null);
       setInviteOpen(false);
     } catch (err) {
       if (!isSessionExpiredError(err)) {
@@ -273,24 +506,31 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
       const res = await hubApi.bulkInviteUsers({
         rawInput: bulkText,
         role: bulkRole,
-        department: bulkDept.trim() || 'Operations',
+        team: bulkTeam.trim() || undefined,
+        department: bulkTeam.trim() || undefined,
+        defaultManagerUid: bulkTopOfOrg ? '' : bulkManagerUid || undefined,
+        defaultTopOfOrg: bulkTopOfOrg,
         country: bulkCountry.trim() || 'Singapore',
       });
       if (res.invited.length > 0) {
         onUsersChange([...res.invited, ...users]);
       }
+      if (res.orgDirectory && onOrgDirectoryChange) {
+        onOrgDirectoryChange(res.orgDirectory);
+      }
+      const rowErrors = res.rowErrors ?? [];
       setBulkReport({
         invitedCount: res.invited.length,
         skipped: res.skipped,
-        invalid: res.invalid,
+        rowErrors,
       });
       onShowToast?.(
-        `Bulk invite complete: ${res.invited.length} invited${
+        `Bulk invite complete: ${res.invited.length} invited and added to People${
           res.skipped.length ? `, ${res.skipped.length} skipped` : ''
-        }.`,
+        }${rowErrors.length ? `, ${rowErrors.length} row error(s)` : ''}.`,
         res.invited.length > 0 ? 'success' : 'info',
       );
-      if (res.skipped.length === 0 && res.invalid.length === 0) {
+      if (res.skipped.length === 0 && rowErrors.length === 0) {
         setBulkText('');
         setBulkOpen(false);
       }
@@ -304,10 +544,16 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
   };
 
   const openEditModal = (u: HubUser) => {
+    const matchedOrg = orgPersonByEmail.get(normalizeEmail(u.email));
+    const currentTeam = matchedOrg?.department || u.department || '';
+    const currentMgrUid = matchedOrg?.managerUid ?? u.managerUid ?? '';
     setEditingUser(u);
     setEditName(u.fullName || '');
+    setEditJobTitle(matchedOrg?.jobTitle || u.jobTitle || '');
     setEditRole(isPendingRole(u.role) ? 'sales' : normalizeRole(u.role));
-    setEditDept(u.department === 'Unassigned' ? 'Sales' : u.department || 'Operations');
+    setEditTeam(currentTeam === 'Unassigned' ? '' : currentTeam);
+    setEditManagerUid(currentMgrUid);
+    setEditTopOfOrg(!currentMgrUid);
     setEditCountry(u.country || 'Singapore');
     setLocalError(null);
   };
@@ -315,17 +561,31 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
   const handleSaveEditModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
-    await handleUpdateUser(
+    if (!editTeam.trim()) {
+      setLocalError('Team is required.');
+      return;
+    }
+    if (!editTopOfOrg && !editManagerUid) {
+      setLocalError('Reporting manager is required (or choose top of organization).');
+      return;
+    }
+    const ok = await handleUpdateUser(
       editingUser,
       {
         fullName: editName.trim(),
+        jobTitle: editJobTitle.trim(),
         role: editRole,
-        department: editDept.trim() || 'Operations',
+        team: editTeam.trim(),
+        department: editTeam.trim(),
+        managerUid: editTopOfOrg ? '' : editManagerUid,
+        isTopOfOrg: editTopOfOrg,
         country: editCountry.trim() || 'Singapore',
       },
       `Saved changes for ${editName.trim() || editingUser.email}.`,
     );
-    setEditingUser(null);
+    if (ok) {
+      setEditingUser(null);
+    }
   };
 
   const handleConfirmRemove = async () => {
@@ -337,9 +597,17 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
     setBusy(true);
     setLocalError(null);
     try {
-      await hubApi.deleteUser(removingUser.id);
+      const res = await hubApi.deleteUser(removingUser.id);
       onUsersChange(users.filter((u) => u.id !== removingUser.id));
-      onShowToast?.(`Removed ${removingUser.fullName} (${removingUser.email}).`, 'info');
+      if (res.orgDirectory && onOrgDirectoryChange) {
+        onOrgDirectoryChange(res.orgDirectory);
+      }
+      onShowToast?.(
+        canonicalStatus(removingUser.status) === 'invited'
+          ? `Revoked invitation for ${removingUser.fullName} (${removingUser.email}).`
+          : `Removed ${removingUser.fullName} (${removingUser.email}).`,
+        'info',
+      );
       setRemovingUser(null);
     } catch (err) {
       if (!isSessionExpiredError(err)) {
@@ -582,7 +850,7 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
             <thead>
               <tr className="border-b border-black/10 text-[11px] font-mono-identia uppercase tracking-wider text-neutral-500">
                 <th className="py-3 px-4 font-normal atlas-sticky-col">User</th>
-                <th className="py-3 px-3 font-normal">Department</th>
+                <th className="py-3 px-3 font-normal">Team &amp; Manager</th>
                 <th className="py-3 px-3 font-normal">Role</th>
                 <th className="py-3 px-3 font-normal">Status</th>
                 <th className="py-3 px-3 font-normal">Date Joined</th>
@@ -596,6 +864,11 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                 const isPending = status === 'pending' || isPendingRole(u.role);
                 const isSelf = u.uid === currentUser.uid;
                 const chosenPendingRole = (u.id ? pendingRoleSelection[u.id] : undefined) || 'sales';
+                const matchedOrg = orgPersonByEmail.get(normalizeEmail(u.email));
+                const effectiveManagerUid = matchedOrg?.managerUid ?? u.managerUid ?? '';
+                const managerPerson = effectiveManagerUid
+                  ? orgPersonByUid.get(effectiveManagerUid)
+                  : null;
 
                 return (
                   <tr
@@ -616,6 +889,11 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                       <p className="text-[11px] text-neutral-500 truncate mt-0.5 leading-snug">
                         {u.email}
                       </p>
+                      {(matchedOrg?.jobTitle || u.jobTitle) && (
+                        <p className="text-[10.5px] text-slate-500 truncate mt-0.5">
+                          {matchedOrg?.jobTitle || u.jobTitle}
+                        </p>
+                      )}
                       {status === 'invited' && u.invitedByName && (
                         <p className="text-[10px] text-[#4C4CDE] mt-0.5 truncate">
                           Invited by {u.invitedByName}
@@ -624,10 +902,16 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                     </td>
 
                     <td className="py-3 px-3 align-middle text-neutral-700 whitespace-nowrap">
-                      <span>{u.department || 'Unassigned'}</span>
-                      {u.country && u.country !== 'Global' && (
-                        <span className="text-[11px] text-neutral-400"> · {u.country}</span>
-                      )}
+                      <p className="font-medium text-slate-800">
+                        {matchedOrg?.department || u.department || 'Unassigned'}
+                      </p>
+                      <p className="text-[10.5px] text-neutral-500">
+                        {managerPerson
+                          ? `Reports to ${managerPerson.fullName}`
+                          : (matchedOrg?.department || u.department) === 'Unassigned'
+                            ? 'Unassigned'
+                            : 'Top of organization'}
+                      </p>
                     </td>
 
                     <td className="py-3 px-3 align-middle whitespace-nowrap">
@@ -751,15 +1035,7 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() =>
-                                handleUpdateUser(
-                                  u,
-                                  { status: status === 'deactivated' ? 'active' : 'deactivated' },
-                                  status === 'deactivated'
-                                    ? `Reactivated ${u.fullName}.`
-                                    : `Deactivated ${u.fullName}. Their access has been revoked immediately.`,
-                                )
-                              }
+                              onClick={() => handleTriggerDeactivateToggle(u)}
                               className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
                                 status === 'deactivated'
                                   ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -862,86 +1138,115 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
         >
           <form
             onSubmit={handleInviteSubmit}
-            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter atlas-modal-scroll max-w-md w-full my-auto"
+            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter max-w-lg w-full my-auto overflow-visible"
           >
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <MailPlus className="w-4 h-4 text-[#5B5BF5]" />
-                <h3 className="text-sm font-semibold text-slate-900">Invite New User</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Invite &amp; Onboard User</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setInviteOpen(false)}
+                aria-label="Close invite modal"
                 className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-4 text-xs">
+            <div className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
               <p className="text-slate-500 leading-relaxed">
-                Pre-assign a role to an email address. When this user signs in with the same email,
-                their account will automatically activate with that role.
+                Invited people are added immediately to <strong>People &gt; Organization</strong>{' '}
+                under their chosen team and reporting manager with an <strong>Invited</strong> badge
+                until first sign-in.
               </p>
 
-              <div className="space-y-1.5">
-                <label className="block font-semibold text-slate-700">Work Email *</label>
-                <input
-                  type="email"
-                  required
-                  value={inviteEmail}
-                  onChange={(e) => setInviteEmail(e.target.value)}
-                  placeholder="balajee.chandrasekar@1cloudhub.com"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block font-semibold text-slate-700">Assigned Role *</label>
-                <select
-                  value={inviteRole}
-                  onChange={(e) => setInviteRole(normalizeRole(e.target.value))}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-[#5B5BF5]"
-                >
-                  {VALID_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {ROLE_METADATA[r].label}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-slate-500">
-                  {ROLE_METADATA[inviteRole].shortDescription}
-                </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-slate-700">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={inviteName}
+                    onChange={(e) => setInviteName(e.target.value)}
+                    placeholder="Priya Subramanian"
+                    data-testid="invite-fullname-input"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-slate-700">Work Email *</label>
+                  <input
+                    type="email"
+                    required
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="priya.s@1cloudhub.com"
+                    data-testid="invite-email-input"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-slate-700">Full Name (optional)</label>
+                  <label className="block font-semibold text-slate-700">Job Title *</label>
                   <input
                     type="text"
-                    value={inviteName}
-                    onChange={(e) => setInviteName(e.target.value)}
-                    placeholder="Auto-filled from email"
+                    required
+                    value={inviteJobTitle}
+                    onChange={(e) => setInviteJobTitle(e.target.value)}
+                    placeholder="Solutions Architect"
+                    data-testid="invite-jobtitle-input"
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-slate-700">Department (optional)</label>
-                  <input
-                    type="text"
-                    list="dept-suggestions"
-                    value={inviteDept}
-                    onChange={(e) => setInviteDept(e.target.value)}
-                    placeholder="Sales, Delivery, Presales..."
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
-                  />
-                  <datalist id="dept-suggestions">
-                    {deptOptions.map((d) => (
-                      <option key={d} value={d} />
+                  <label className="block font-semibold text-slate-700">Access Role *</label>
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(normalizeRole(e.target.value))}
+                    data-testid="invite-role-select"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-[#5B5BF5]"
+                  >
+                    {VALID_ROLES.map((r) => (
+                      <option key={r} value={r}>
+                        {ROLE_METADATA[r].label}
+                      </option>
                     ))}
-                  </datalist>
+                  </select>
                 </div>
               </div>
+
+              <TeamCombobox
+                id="invite-team-picker"
+                label="Team"
+                required
+                value={inviteTeam}
+                teams={teamOptions}
+                canAddTeam={isAdmin}
+                disabled={busy}
+                onChange={handleInviteTeamChange}
+                onCreateTeam={handleCreateTeamInline}
+              />
+
+              <ReportingManagerCombobox
+                id="invite-manager-picker"
+                label="Reporting Manager"
+                required
+                value={inviteManagerUid}
+                isTopOfOrg={inviteTopOfOrg}
+                orgPeople={orgDirectory}
+                allowTopOfOrg={isAdmin}
+                disabled={busy}
+                suggestedHint={inviteSuggestedHint}
+                onChange={({ managerUid, isTopOfOrg }) => {
+                  setInviteManagerUid(managerUid);
+                  setInviteTopOfOrg(isTopOfOrg);
+                  setInviteSuggestedHint(null);
+                }}
+              />
 
               <div className="space-y-1.5">
                 <label className="block font-semibold text-slate-700">Country / Office</label>
@@ -953,9 +1258,15 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
                 />
               </div>
+
+              {localError && (
+                <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[11px] text-red-700">
+                  {localError}
+                </div>
+              )}
             </div>
 
-            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2 rounded-b-2xl">
               <button
                 type="button"
                 onClick={() => setInviteOpen(false)}
@@ -965,11 +1276,19 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={busy || !inviteEmail.trim()}
+                disabled={
+                  busy ||
+                  !inviteName.trim() ||
+                  !inviteEmail.trim() ||
+                  !inviteJobTitle.trim() ||
+                  !inviteTeam.trim() ||
+                  (!inviteTopOfOrg && !inviteManagerUid)
+                }
+                data-testid="submit-invite-user-btn"
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5B5BF5] hover:bg-[#4C4CDE] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
               >
                 {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Create Invitation</span>
+                <span>Send Invitation</span>
               </button>
             </div>
           </form>
@@ -986,7 +1305,7 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
         >
           <form
             onSubmit={handleBulkSubmit}
-            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter atlas-modal-scroll max-w-lg w-full my-auto"
+            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter max-w-xl w-full my-auto overflow-visible"
           >
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -996,16 +1315,17 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setBulkOpen(false)}
+                aria-label="Close bulk invite modal"
                 className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-4 text-xs">
+            <div className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-slate-700">Role for All Invited *</label>
+                  <label className="block font-semibold text-slate-700">Role for Batch *</label>
                   <select
                     value={bulkRole}
                     onChange={(e) => setBulkRole(normalizeRole(e.target.value))}
@@ -1018,23 +1338,38 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                     ))}
                   </select>
                 </div>
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-slate-700">Default Department</label>
-                  <input
-                    type="text"
-                    list="dept-suggestions"
-                    value={bulkDept}
-                    onChange={(e) => setBulkDept(e.target.value)}
-                    placeholder="Sales"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
-                  />
-                </div>
+                <TeamCombobox
+                  id="bulk-team-picker"
+                  label="Default Team (optional if in CSV)"
+                  required={false}
+                  value={bulkTeam}
+                  teams={teamOptions}
+                  canAddTeam={isAdmin}
+                  disabled={busy}
+                  onChange={handleBulkTeamChange}
+                  onCreateTeam={handleCreateTeamInline}
+                />
               </div>
+
+              <ReportingManagerCombobox
+                id="bulk-manager-picker"
+                label="Default Reporting Manager (optional if managerEmail in CSV)"
+                required={false}
+                value={bulkManagerUid}
+                isTopOfOrg={bulkTopOfOrg}
+                orgPeople={orgDirectory}
+                allowTopOfOrg={isAdmin}
+                disabled={busy}
+                onChange={({ managerUid, isTopOfOrg }) => {
+                  setBulkManagerUid(managerUid);
+                  setBulkTopOfOrg(isTopOfOrg);
+                }}
+              />
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="font-semibold text-slate-700">
-                    Paste Emails or Upload CSV
+                    Paste CSV Rows (with Team &amp; Manager Email) or Upload CSV
                   </label>
                   <button
                     type="button"
@@ -1060,45 +1395,68 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                     setBulkReport(null);
                   }}
                   placeholder={
-                    'Paste one email per line, comma-separated emails, or CSV rows:\nemail,name,department\najay.samuel@1cloudhub.com,Ajay Samuel A,Presales\ndevika@1cloudhub.com,Devika Varghese,Sales'
+                    'email,fullName,jobTitle,team,managerEmail\nmeera.n@1cloudhub.com,Meera Nair,Cloud Engineer,Presales,ajay.samuel@1cloudhub.com\nkiran.r@1cloudhub.com,Kiran Rao,Account Executive,Sales,phani@1cloudhub.com'
                   }
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono text-[11px] focus:outline-none focus:border-[#5B5BF5]"
                 />
                 <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
                   <span className="font-medium text-emerald-700">
-                    {bulkPreview.entries.length} valid{' '}
-                    {bulkPreview.entries.length === 1 ? 'email' : 'emails'} ready
+                    {bulkPreview.rows.length} valid{' '}
+                    {bulkPreview.rows.length === 1 ? 'row' : 'rows'} ready
                   </span>
                   {bulkPreview.duplicateCount > 0 && (
-                    <span>{bulkPreview.duplicateCount} duplicate(s) deduplicated</span>
+                    <span>{bulkPreview.duplicateCount} duplicate(s)</span>
                   )}
-                  {bulkPreview.invalid.length > 0 && (
-                    <span className="text-red-600">{bulkPreview.invalid.length} invalid line(s)</span>
+                  {bulkPreview.errors.length > 0 && (
+                    <span className="text-red-600 font-medium">
+                      {bulkPreview.errors.length} row error(s)
+                    </span>
                   )}
                 </div>
+
+                {bulkPreview.errors.length > 0 && (
+                  <div className="rounded-lg border border-red-200 bg-red-50/70 p-2.5 space-y-1 text-[11px] text-red-700 max-h-28 overflow-y-auto">
+                    {bulkPreview.errors.map((err) => (
+                      <p key={`${err.rowNumber}-${err.error}`}>
+                        <strong>Row {err.rowNumber}:</strong> {err.error}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {bulkReport && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-[11px]">
                   <p className="font-semibold text-slate-900">
-                    Invited {bulkReport.invitedCount} user(s).
+                    Invited {bulkReport.invitedCount} user(s) and added to People.
                   </p>
                   {bulkReport.skipped.length > 0 && (
-                    <p className="text-amber-800">
-                      Skipped {bulkReport.skipped.length}:{' '}
-                      {bulkReport.skipped.map((s) => `${s.email} (${s.reason})`).join(', ')}
-                    </p>
+                    <div className="text-amber-800 space-y-0.5">
+                      <p className="font-semibold">Skipped ({bulkReport.skipped.length}):</p>
+                      {bulkReport.skipped.map((s) => (
+                        <p key={`${s.rowNumber}-${s.email}`}>
+                          {s.rowNumber ? `Row ${s.rowNumber} · ` : ''}
+                          {s.email}: {s.reason}
+                        </p>
+                      ))}
+                    </div>
                   )}
-                  {bulkReport.invalid.length > 0 && (
-                    <p className="text-red-700">
-                      Invalid: {bulkReport.invalid.slice(0, 5).join(', ')}
-                    </p>
+                  {bulkReport.rowErrors.length > 0 && (
+                    <div className="text-red-700 space-y-0.5">
+                      <p className="font-semibold">Errors by row ({bulkReport.rowErrors.length}):</p>
+                      {bulkReport.rowErrors.map((err) => (
+                        <p key={`${err.rowNumber}-${err.email || err.raw}`}>
+                          <strong>Row {err.rowNumber}</strong>
+                          {err.email ? ` (${err.email})` : ''}: {err.error}
+                        </p>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}
             </div>
 
-            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2 rounded-b-2xl">
               <button
                 type="button"
                 onClick={() => setBulkOpen(false)}
@@ -1108,11 +1466,11 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={busy || bulkPreview.entries.length === 0}
+                disabled={busy || bulkPreview.rows.length === 0}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5B5BF5] hover:bg-[#4C4CDE] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
               >
                 {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Invite {bulkPreview.entries.length} User(s)</span>
+                <span>Invite {bulkPreview.rows.length} User(s)</span>
               </button>
             </div>
           </form>
@@ -1129,62 +1487,94 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
         >
           <form
             onSubmit={handleSaveEditModal}
-            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter atlas-modal-scroll max-w-md w-full my-auto"
+            className="atlas-glass-modal rounded-2xl border border-slate-200/80 glean-modal-enter max-w-lg w-full my-auto overflow-visible"
           >
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Edit User</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Edit User &amp; Organization</h3>
                 <p className="text-[11px] text-slate-500">{editingUser.email}</p>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingUser(null)}
+                aria-label="Close edit user modal"
                 className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-4 text-xs">
-              <div className="space-y-1.5">
-                <label className="block font-semibold text-slate-700">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
-                />
+            <div className="p-6 space-y-4 text-xs overflow-visible">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-slate-700">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-slate-700">Job Title</label>
+                  <input
+                    type="text"
+                    value={editJobTitle}
+                    onChange={(e) => setEditJobTitle(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
+                  />
+                </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block font-semibold text-slate-700">Role</label>
-                <select
-                  value={editRole}
-                  onChange={(e) => setEditRole(normalizeRole(e.target.value))}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-[#5B5BF5]"
-                >
-                  {VALID_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {ROLE_METADATA[r].label}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-slate-500">
-                  {ROLE_METADATA[editRole].shortDescription}
-                </p>
-              </div>
+              <TeamCombobox
+                id="edit-user-team-picker"
+                label="Team"
+                required
+                value={editTeam}
+                teams={teamOptions}
+                canAddTeam={isAdmin}
+                disabled={busy}
+                onChange={(nextTeam) => setEditTeam(nextTeam)}
+                onCreateTeam={handleCreateTeamInline}
+              />
+
+              <ReportingManagerCombobox
+                id="edit-user-manager-picker"
+                label="Reporting Manager"
+                required
+                value={editManagerUid}
+                isTopOfOrg={editTopOfOrg}
+                orgPeople={orgDirectory}
+                excludeUids={[
+                  editingUser.uid,
+                  ...getSelfAndDescendantUids(
+                    orgPersonByEmail.get(normalizeEmail(editingUser.email))?.uid,
+                    orgDirectory,
+                  ),
+                ]}
+                allowTopOfOrg={isAdmin}
+                disabled={busy}
+                onChange={({ managerUid, isTopOfOrg }) => {
+                  setEditManagerUid(managerUid);
+                  setEditTopOfOrg(isTopOfOrg);
+                }}
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-slate-700">Department</label>
-                  <input
-                    type="text"
-                    list="dept-suggestions"
-                    value={editDept}
-                    onChange={(e) => setEditDept(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:border-[#5B5BF5]"
-                  />
+                  <label className="block font-semibold text-slate-700">Access Role</label>
+                  <select
+                    value={editRole}
+                    onChange={(e) => setEditRole(normalizeRole(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-[#5B5BF5]"
+                  >
+                    {VALID_ROLES.map((r) => (
+                      <option key={r} value={r}>
+                        {ROLE_METADATA[r].label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="space-y-1.5">
                   <label className="block font-semibold text-slate-700">Country</label>
@@ -1196,9 +1586,20 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
                   />
                 </div>
               </div>
+
+              <p className="text-[11px] text-slate-500">
+                Changes to Team and Reporting Manager update both User Management and People &gt;
+                Organization immediately without affecting access permissions.
+              </p>
+
+              {localError && (
+                <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[11px] text-red-700">
+                  {localError}
+                </div>
+              )}
             </div>
 
-            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+            <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2 rounded-b-2xl">
               <button
                 type="button"
                 onClick={() => setEditingUser(null)}
@@ -1217,6 +1618,20 @@ export const UserManagementPanel: React.FC<UserManagementPanelProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {/* DEACTIVATE WITH DIRECT REPORTS REASSIGNMENT MODAL */}
+      {reassignDeactivateState && (
+        <DeactivateReassignModal
+          targetName={reassignDeactivateState.user.fullName}
+          targetOrgUid={reassignDeactivateState.orgUid}
+          directReports={reassignDeactivateState.directReports}
+          orgPeople={orgDirectory}
+          busy={busy}
+          error={reassignDeactivateState.error}
+          onCancel={() => setReassignDeactivateState(null)}
+          onConfirm={(newManagerUid) => void handleConfirmReassignAndDeactivate(newManagerUid)}
+        />
       )}
 
       {/* CONFIRM REMOVE MODAL */}

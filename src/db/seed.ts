@@ -27,6 +27,7 @@ import {
   isExcludedServiceAccount,
   validateOrgDirectoryEntries,
 } from '../utils/orgChart.ts';
+import { runActiveUsersDirectoryBackfill } from './repository.ts';
 
 export const CONNECTOR_DESCRIPTIONS: Record<string, string> = {
   sharepoint:
@@ -1806,7 +1807,12 @@ export async function seedRealOrgDirectory(): Promise<void> {
     }
   }
 
-  // Post-seed sanity check: verify no node appears in its own descendants and every person appears once
+  // Safe, repeatable additive backfill for any active users missing from org_directory
+  await runActiveUsersDirectoryBackfill().catch((err) => {
+    console.warn('Active users directory backfill skipped:', err);
+  });
+
+  // Post-seed sanity check: verify no active/invited node appears in its own descendants
   const finalRows = await db.select().from(orgDirectory);
   assertOrgTreeIntegrity(
     finalRows.map((r) => ({
@@ -1820,6 +1826,9 @@ export async function seedRealOrgDirectory(): Promise<void> {
       country: r.country,
       location: r.location,
       role: r.role,
+      status: r.status,
+      userUid: r.userUid,
+      createdByInvite: r.createdByInvite,
       photoUrl: r.photoUrl,
     })),
   );

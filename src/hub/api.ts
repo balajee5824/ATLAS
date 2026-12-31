@@ -28,6 +28,7 @@ import type {
   HubNotification,
   HubOrgPerson,
   HubOrgSettings,
+  HubOrgTeamSummary,
   HubPrompt,
   HubPromptInputField,
   HubRolloutMilestone,
@@ -37,6 +38,36 @@ import type {
   PreviewSnapshot,
   SourceFreshnessItem,
 } from './types';
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly directReports?: Array<{
+    uid: string;
+    fullName: string;
+    jobTitle: string;
+    department: string;
+  }>;
+  constructor(
+    message: string,
+    options: {
+      status: number;
+      code?: string;
+      directReports?: Array<{
+        uid: string;
+        fullName: string;
+        jobTitle: string;
+        department: string;
+      }>;
+    },
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = options.status;
+    this.code = options.code;
+    this.directReports = options.directReports;
+  }
+}
 
 export class AccountBlockedError extends Error {
   readonly code: 'ACCOUNT_DEACTIVATED' | 'ACCOUNT_PENDING' | 'ACCOUNT_REMOVED';
@@ -80,7 +111,16 @@ function notifyAccountBlocked(
 async function parseJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const payload = data as { error?: string; code?: string };
+    const payload = data as {
+      error?: string;
+      code?: string;
+      directReports?: Array<{
+        uid: string;
+        fullName: string;
+        jobTitle: string;
+        department: string;
+      }>;
+    };
     const msg = payload.error || `Request failed (${res.status})`;
     if (
       payload.code === 'ACCOUNT_DEACTIVATED' ||
@@ -96,7 +136,11 @@ async function parseJson<T>(res: Response): Promise<T> {
     if (res.status === 401) {
       throw new SessionExpiredError(msg);
     }
-    throw new Error(msg);
+    throw new ApiRequestError(msg, {
+      status: res.status,
+      code: payload.code,
+      directReports: payload.directReports,
+    });
   }
   return data as T;
 }
@@ -1683,13 +1727,75 @@ export const hubApi = {
     return parseJson(res);
   },
 
+  async getOrgTeams(): Promise<{ teams: HubOrgTeamSummary[] }> {
+    const res = await authFetch('/api/app/org-teams');
+    return parseJson(res);
+  },
+
+  async createOrgTeam(payload: {
+    name: string;
+    leadUid?: string;
+  }): Promise<{ team: { name: string; leadUid?: string }; teams: HubOrgTeamSummary[] }> {
+    const res = await authFetch('/api/app/org-teams', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseJson(res);
+  },
+
+  async updateOrgPerson(
+    uid: string,
+    payload: {
+      fullName?: string;
+      jobTitle?: string;
+      team?: string;
+      department?: string;
+      managerUid?: string;
+      isTopOfOrg?: boolean;
+      status?: 'active' | 'deactivated';
+      reassignReportsToUid?: string;
+    },
+  ): Promise<{
+    person: HubOrgPerson;
+    user: HubUser | null;
+    orgDirectory: HubOrgPerson[];
+    users: HubUser[];
+  }> {
+    const res = await authFetch(`/api/app/org-directory/${encodeURIComponent(uid)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    return parseJson(res);
+  },
+
+  async runOrgDirectoryBackfill(): Promise<{
+    insertedCount: number;
+    linkedCount: number;
+    skippedCount: number;
+    orgDirectory: HubOrgPerson[];
+  }> {
+    const res = await authFetch('/api/app/admin/org-directory/backfill', {
+      method: 'POST',
+    });
+    return parseJson(res);
+  },
+
   async inviteUser(payload: {
     email: string;
     role: string;
-    fullName?: string;
+    fullName: string;
+    jobTitle: string;
+    team: string;
     department?: string;
+    managerUid?: string;
+    isTopOfOrg?: boolean;
     country?: string;
-  }): Promise<{ user: HubUser }> {
+  }): Promise<{
+    user: HubUser;
+    orgPerson?: HubOrgPerson;
+    orgDirectory?: HubOrgPerson[];
+    confirmationMessage?: string;
+  }> {
     const res = await authFetch('/api/app/admin/users/invite', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1700,13 +1806,18 @@ export const hubApi = {
   async bulkInviteUsers(payload: {
     rawInput: string;
     role: string;
+    team?: string;
     department?: string;
+    defaultManagerUid?: string;
+    defaultTopOfOrg?: boolean;
     country?: string;
   }): Promise<{
     invited: HubUser[];
-    skipped: Array<{ email: string; reason: string }>;
+    skipped: Array<{ rowNumber?: number; email: string; reason: string }>;
     invalid: string[];
+    rowErrors?: Array<{ rowNumber: number; email?: string; raw: string; error: string }>;
     duplicateInBatch: number;
+    orgDirectory?: HubOrgPerson[];
   }> {
     const res = await authFetch('/api/app/admin/users/bulk-invite', {
       method: 'POST',
@@ -1719,13 +1830,24 @@ export const hubApi = {
     id: number,
     payload: {
       fullName?: string;
+      jobTitle?: string;
       role?: string;
+      team?: string;
       department?: string;
+      managerUid?: string;
+      isTopOfOrg?: boolean;
       country?: string;
       status?: string;
+      reassignReportsToUid?: string;
       permissions?: HubUserPermissions;
     },
-  ): Promise<{ user: HubUser; approved?: boolean }> {
+  ): Promise<{
+    user: HubUser;
+    orgPerson?: HubOrgPerson | null;
+    orgDirectory?: HubOrgPerson[];
+    users?: HubUser[];
+    approved?: boolean;
+  }> {
     const res = await authFetch(`/api/app/admin/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -1733,7 +1855,11 @@ export const hubApi = {
     return parseJson(res);
   },
 
-  async deleteUser(id: number): Promise<{ deleted: boolean; id: number }> {
+  async deleteUser(id: number): Promise<{
+    deleted: boolean;
+    id: number;
+    orgDirectory?: HubOrgPerson[];
+  }> {
     const res = await authFetch(`/api/app/admin/users/${id}`, {
       method: 'DELETE',
     });

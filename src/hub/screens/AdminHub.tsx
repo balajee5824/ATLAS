@@ -17,6 +17,7 @@ import { ONE_CLOUD_HUB_TAXONOMY } from '../../utils/taxonomy';
 import type {
   HubAuditLog,
   HubCategory,
+  HubOrgPerson,
   HubOrgSettings,
   HubRolloutMilestone,
   HubScreen,
@@ -32,6 +33,7 @@ interface AdminHubProps {
   screen: 'admin' | 'admin-users' | 'admin-taxonomy' | 'admin-rollout';
   currentUser: HubUser;
   users: HubUser[];
+  orgDirectory: HubOrgPerson[];
   categories: HubCategory[];
   auditLogs: HubAuditLog[];
   rolloutMilestones: HubRolloutMilestone[];
@@ -40,6 +42,7 @@ interface AdminHubProps {
   onNavigate: (screen: HubScreen) => void;
   onAdminUpdated: (payload: {
     users?: HubUser[];
+    orgDirectory?: HubOrgPerson[];
     categories?: HubCategory[];
     settings?: HubOrgSettings;
     rolloutMilestones?: HubRolloutMilestone[];
@@ -75,6 +78,7 @@ export const AdminHub: React.FC<AdminHubProps> = ({
   screen,
   currentUser,
   users,
+  orgDirectory,
   categories,
   auditLogs,
   rolloutMilestones,
@@ -510,10 +514,14 @@ export const AdminHub: React.FC<AdminHubProps> = ({
         <UserManagementPanel
           currentUser={currentUser}
           users={users}
+          orgDirectory={orgDirectory}
           departments={Array.isArray(settings.departments) ? settings.departments : []}
           isAdmin={isAdmin}
           previewMode={previewMode}
           onUsersChange={(nextUsers) => onAdminUpdated({ users: nextUsers })}
+          onOrgDirectoryChange={(nextOrgDirectory) =>
+            onAdminUpdated({ orgDirectory: nextOrgDirectory })
+          }
           onOpenPermissionsModal={(u) => setEditingPermUser(u)}
           onShowToast={onShowToast}
           onRequireSignIn={onRequireSignIn}

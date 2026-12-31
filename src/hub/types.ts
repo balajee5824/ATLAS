@@ -49,6 +49,7 @@ export interface HubUser {
   invitedByUid?: string;
   invitedByName?: string;
   invitedAt?: string | null;
+  inviteExpiresAt?: string | null;
   joinedAt?: string | null;
   onboardingCompletedAt?: string | null;
   createdAt?: string | null;
@@ -67,7 +68,17 @@ export interface HubOrgPerson {
   country: string;
   location: string;
   role: string;
+  status?: 'active' | 'invited' | 'deactivated' | string;
+  userUid?: string;
+  createdByInvite?: boolean;
   photoUrl?: string | null;
+}
+
+export interface HubOrgTeamSummary {
+  name: string;
+  memberCount: number;
+  leadUid: string | null;
+  leadName: string | null;
 }
 
 export interface HubCategory {

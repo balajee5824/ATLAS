@@ -43,6 +43,7 @@ export const users = pgTable('users', {
   invitedByUid: text('invited_by_uid').notNull().default(''),
   invitedByName: text('invited_by_name').notNull().default(''),
   invitedAt: timestamp('invited_at'),
+  inviteExpiresAt: timestamp('invite_expires_at'),
   joinedAt: timestamp('joined_at'),
   onboardingCompletedAt: timestamp('onboarding_completed_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -457,10 +458,16 @@ export const orgDirectory = pgTable('org_directory', {
   country: text('country').notNull().default('Global'),
   location: text('location').notNull().default(''),
   role: text('role').notNull().default('delivery'),
+  status: text('status').notNull().default('active'),
+  userUid: text('user_uid').notNull().default(''),
+  createdByInvite: boolean('created_by_invite').notNull().default(false),
   photoUrl: text('photo_url'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('org_directory_status_idx').on(table.status),
+  index('org_directory_user_uid_idx').on(table.userUid),
+]);
 
 export const documentsRelations = relations(documents, ({ one, many }) => ({
   category: one(categories, { fields: [documents.categoryId], references: [categories.id] }),
